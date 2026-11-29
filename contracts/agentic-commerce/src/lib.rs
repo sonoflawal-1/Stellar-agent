@@ -34,6 +34,11 @@ pub enum Error {
     BatchTooLarge = 13,
     /// Router swap did not meet the client’s slippage guard.
     SlippageExceeded = 14,
+    InvalidEvaluatorQuorum = 15,
+    InvalidEvaluatorWeight = 16,
+    DuplicateEvaluator = 17,
+    EvaluatorWeightOverflow = 18,
+    NotMultiEvaluatorJob = 19,
 }
 
 /// Lifecycle states for a job escrow.
@@ -250,6 +255,8 @@ enum DataKey {
     RewardPerShare(Address),
     RewardRemainder(Address),
     RewardAccount(Address, Address),
+    /// Ordered job ids per status for paginated list getters (#1032).
+    StatusIndex(JobStatus),
 }
 
 const DEFAULT_FEE_BPS: u32 = 100; // 1%
@@ -272,6 +279,7 @@ const MAX_DELIVERABLE_LEN: u32 = 1024;
 /// #706 — maximum metadata URI length accepted alongside a content hash.
 const MAX_METADATA_URI_LEN: u32 = 1024;
 const MAX_EVALUATORS: u32 = 5;
+const MAX_MILESTONES: u32 = 20;
 const DEFAULT_MULTI_EVAL_THRESHOLD: i128 = i128::MAX;
 const CHANNEL_DISPUTE_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// #698 — maximum number of jobs that may be created in a single atomic batch.
@@ -626,6 +634,41 @@ impl AgenticCommerceContract {
         if paused {
             panic_with_error!(env, Error::ChannelsPaused);
         }
+    }
+
+    fn push_job_status_index(env: &Env, status: JobStatus, job_id: u64) {
+        let key = DataKey::StatusIndex(status);
+        let mut ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        ids.push_back(job_id);
+        env.storage().persistent().set(&key, &ids);
+    }
+
+    fn remove_job_status_index(env: &Env, status: JobStatus, job_id: u64) {
+        let key = DataKey::StatusIndex(status);
+        let Some(mut ids): Option<Vec<u64>> = env.storage().persistent().get(&key) else {
+            return;
+        };
+        let mut next = Vec::new(env);
+        let len = ids.len();
+        for i in 0..len {
+            let id = ids.get(i).unwrap();
+            if id != job_id {
+                next.push_back(id);
+            }
+        }
+        env.storage().persistent().set(&key, &next);
+    }
+
+    fn transition_job_status_index(env: &Env, job_id: u64, from: JobStatus, to: JobStatus) {
+        if from == to {
+            return;
+        }
+        Self::remove_job_status_index(env, from, job_id);
+        Self::push_job_status_index(env, to, job_id);
     }
 
     /// Compute the platform fee for a given budget using safe arithmetic (#28, #539).
@@ -994,6 +1037,7 @@ impl AgenticCommerceContract {
             submitted_at: 0,              // #716
         };
         env.storage().persistent().set(&DataKey::Job(next), &job);
+        Self::push_job_status_index(&env, JobStatus::Funded, next);
         env.storage().instance().set(&DataKey::NextId, &(next + 1));
 
         JobCreated {
@@ -1363,7 +1407,7 @@ impl AgenticCommerceContract {
             || weights.len() != evaluators.len()
             || weight_threshold == 0
         {
-            panic!("invalid evaluator quorum");
+            panic_with_error!(&env, Error::InvalidEvaluatorQuorum);
         }
         if provider == client_addr {
             panic_with_error!(&env, Error::SelfEscrow);
@@ -1380,24 +1424,20 @@ impl AgenticCommerceContract {
             }
             let weight = weights.get(index).unwrap();
             if weight == 0 {
-                panic!("evaluator weight must be positive");
+                panic_with_error!(&env, Error::InvalidEvaluatorWeight);
             }
-            let mut previous = 0;
-            while previous < index {
-                if evaluators.get(previous).unwrap() == evaluator {
-                    panic!("duplicate evaluator");
-                }
-                previous += 1;
+            if weight_map.contains_key(evaluator.clone()) {
+                panic_with_error!(&env, Error::DuplicateEvaluator);
             }
             weight_map.set(evaluator, weight);
             total_weight = total_weight
                 .checked_add(weight)
-                .expect("total weight overflow");
+                .unwrap_or_else(|| panic_with_error!(&env, Error::EvaluatorWeightOverflow));
             index += 1;
         }
         // Acceptance criteria: sum of weights must be >= weight_threshold.
         if total_weight < weight_threshold {
-            panic!("total weight below threshold");
+            panic_with_error!(&env, Error::InvalidEvaluatorQuorum);
         }
 
         // #694 — reject tokens not on the approved whitelist.
@@ -1526,10 +1566,12 @@ impl AgenticCommerceContract {
         if deliverable_hash == zero_hash {
             panic!("deliverable hash cannot be zero");
         }
+        let from_status = job.status;
         job.status = JobStatus::Submitted;
         job.deliverable = deliverable;
         job.deliverable_hash = deliverable_hash.clone();
         job.updated_at = env.ledger().timestamp();
+        Self::transition_job_status_index(&env, id, from_status, job.status);
         env.storage().persistent().set(&DataKey::Job(id), &job);
 
         JobSubmitted {
@@ -1542,7 +1584,7 @@ impl AgenticCommerceContract {
     }
 
     /// Evaluator approves the deliverable. Splits budget between provider and
-    /// treasury according to the current `fee_bps` setting.
+    /// treasury according to the fee rate snapshotted at job creation.
     ///
     /// Fee is computed with a multiply-first approach (`budget * fee_bps /
     /// BPS_DENOM`) so that micro-budgets smaller than 10,000 atomic units
@@ -1597,9 +1639,11 @@ impl AgenticCommerceContract {
         let fee: i128 = Self::compute_fee(penalized_budget, job.fee_bps);
         let payout: i128 = penalized_budget - fee;
 
+        let from_status = job.status;
         job.status = JobStatus::Completed;
         job.released = job.budget; // full budget has been paid out
         job.updated_at = env.ledger().timestamp();
+        Self::transition_job_status_index(&env, id, from_status, job.status);
         env.storage().persistent().set(&DataKey::Job(id), &job);
 
         let token_client = token::TokenClient::new(&env, &job.token);
@@ -1632,6 +1676,55 @@ impl AgenticCommerceContract {
             timestamp: env.ledger().timestamp(),
         }
         .publish(&env);
+    }
+
+    /// Replace a multi-evaluator job's evaluator with joint client and provider
+    /// authorization. The replacement inherits the slot's weight and must
+    /// approve independently. Available while the job is funded or awaiting approval.
+    pub fn replace_evaluator(env: Env, id: u64, current: Address, replacement: Address) {
+        Self::require_not_paused(&env);
+        let storage = env.storage().persistent();
+        let job_key = DataKey::Job(id);
+        let mut job: Job = storage
+            .get(&job_key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::JobNotFound));
+        job.client.require_auth();
+        job.provider.require_auth();
+
+        if !matches!(
+            job.status,
+            JobStatus::Funded | JobStatus::Submitted | JobStatus::Disputed
+        ) {
+            panic_with_error!(&env, Error::InvalidStatus);
+        }
+        let quorum_key = DataKey::Evaluators(id);
+        let mut quorum: JobEvaluators = storage
+            .get(&quorum_key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NotMultiEvaluatorJob));
+        let index = quorum
+            .evaluators
+            .first_index_of(current.clone())
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NotEvaluator));
+        if replacement == job.provider {
+            panic_with_error!(&env, Error::InvalidParties);
+        }
+        if quorum.evaluator_weights.contains_key(replacement.clone()) {
+            panic_with_error!(&env, Error::DuplicateEvaluator);
+        }
+
+        let weight = quorum.evaluator_weights.get(current.clone()).unwrap();
+        if quorum.approvals.get(current.clone()).unwrap_or(false) {
+            quorum.accumulated_weight -= weight;
+        }
+        quorum.approvals.remove(current.clone());
+        quorum.evaluator_weights.remove(current.clone());
+        quorum.evaluator_weights.set(replacement.clone(), weight);
+        quorum.evaluators.set(index, replacement.clone());
+        storage.set(&quorum_key, &quorum);
+        if job.evaluator == current {
+            job.evaluator = replacement;
+            storage.set(&job_key, &job);
+        }
     }
 
     /// Record an evaluator approval and release escrow when the weighted
@@ -1766,8 +1859,10 @@ impl AgenticCommerceContract {
         let net_budget = job.budget - job.released;
         // Persist settlement before the external token call; failures roll back atomically.
         job.released = job.budget; // mark everything as settled
+        let from_status = job.status;
         job.status = JobStatus::Cancelled;
         job.updated_at = env.ledger().timestamp();
+        Self::transition_job_status_index(&env, id, from_status, job.status);
         env.storage().persistent().set(&DataKey::Job(id), &job);
         env.storage().persistent().remove(&DataKey::Evaluators(id));
 
@@ -1810,8 +1905,10 @@ impl AgenticCommerceContract {
         if job.status != JobStatus::Submitted {
             panic_with_error!(&env, Error::InvalidStatus);
         }
+        let from_status = job.status;
         job.status = JobStatus::Disputed;
         job.updated_at = env.ledger().timestamp();
+        Self::transition_job_status_index(&env, id, from_status, job.status);
         env.storage().persistent().set(&DataKey::Job(id), &job);
 
         JobDisputed {
@@ -1845,7 +1942,8 @@ impl AgenticCommerceContract {
             .set(&DataKey::Treasury, &new_treasury);
     }
 
-    /// Admin updates the platform fee (in basis points). Capped at MAX_FEE_BPS.
+    /// Admin updates the platform fee (in basis points) for newly created jobs.
+    /// Existing jobs retain their creation-time rate. Capped at MAX_FEE_BPS.
     pub fn set_fee_bps(env: Env, caller: Address, new_bps: u32) {
         caller.require_auth();
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -2421,18 +2519,34 @@ impl AgenticCommerceContract {
     /// lightweight per-status statistics without fetching and deserializing
     /// every full Job struct. (#471)
     pub fn get_jobs_count_by_status(env: Env, status: JobStatus) -> u32 {
-        let next_id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1u64);
-        let mut count: u32 = 0;
-        let mut id: u64 = 1;
-        while id < next_id {
-            if let Some(job) = env.storage().persistent().get::<DataKey, Job>(&DataKey::Job(id)) {
-                if job.status == status {
-                    count += 1;
-                }
-            }
-            id += 1;
+        let key = DataKey::StatusIndex(status);
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        ids.len()
+    }
+
+    /// Paginated list of job ids in the given status (maintained on every transition).
+    pub fn get_jobs_by_status(env: Env, status: JobStatus, start: u32, limit: u32) -> Vec<u64> {
+        if limit == 0 || limit > 50 {
+            panic_with_error!(&env, Error::InvalidStatus);
         }
-        count
+        let key = DataKey::StatusIndex(status);
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut out = Vec::new(&env);
+        let end = start.saturating_add(limit).min(ids.len());
+        let mut i = start;
+        while i < end {
+            out.push_back(ids.get(i).unwrap());
+            i += 1;
+        }
+        out
     }
 
     /// Buyer claims a full refund if provider never submitted and the timeout has passed.
@@ -2480,7 +2594,7 @@ impl AgenticCommerceContract {
     /// Provider claims payout if the evaluator never completed the job and the
     /// timeout has passed. Mirrors `claim_refund`'s timeout pattern for the
     /// `Submitted` state, preventing a non-responsive evaluator from locking
-    /// the provider's payment forever (#18).
+    /// the provider's payment forever (#18). Uses the fee rate set at job creation.
     pub fn claim_expired(env: Env, caller: Address, id: u64) {
         Self::require_not_paused(&env); // #29
         caller.require_auth();
@@ -2507,9 +2621,7 @@ impl AgenticCommerceContract {
         // #716 — apply SLA penalty (if any) before computing the fee.
         let (overdue_hours, penalty_bps, penalty) = Self::compute_sla_penalty(&job);
         let penalized_budget = job.budget - penalty;
-        // #28 — overflow-safe fee: divide first, then multiply.
-        let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap();
-        let fee: i128 = Self::compute_fee(penalized_budget, fee_bps);
+        let fee: i128 = Self::compute_fee(penalized_budget, job.fee_bps);
         let payout: i128 = penalized_budget - fee;
 
         job.status = JobStatus::Completed;
@@ -2587,7 +2699,7 @@ impl AgenticCommerceContract {
             panic!("not initialized");
         }
         Self::require_minimum_job_budget(&env, &token, budget);
-        if milestones.is_empty() || milestones.len() > 20 {
+        if milestones.is_empty() || milestones.len() > MAX_MILESTONES {
             panic!("milestones must contain between 1 and 20 entries");
         }
         if client_addr == provider {

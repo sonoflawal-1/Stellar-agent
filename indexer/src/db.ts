@@ -277,6 +277,10 @@ export type EventRow = {
   contract: string;
   event_type: string;
   payload: string;
+  /** Unique-key components (issue #980); may be absent on legacy rows. */
+  tx_hash?: string | null;
+  op_index?: number | null;
+  event_index?: number | null;
 };
 
 export type ParsedEventRow = Omit<EventRow, "payload"> & { payload: Record<string, unknown> };
@@ -302,6 +306,81 @@ export type QueryOptions = {
   toTimestamp?: number;
 };
 
+/** Maximum number of rows any cursor-paginated query may return. */
+export const MAX_PAGE_LIMIT = 100;
+/** Default page size for cursor-paginated queries. */
+export const DEFAULT_PAGE_LIMIT = 20;
+
+/**
+ * Opaque cursor for keyset pagination.  Encodes the unique event key
+ * `(ledger, tx_hash, op_index, event_index)` so ordering is stable even when
+ * multiple events share a ledger.
+ */
+export type EventCursor = {
+  ledger: number;
+  tx_hash: string;
+  op_index: number;
+  event_index: number;
+};
+
+/** Encode a cursor as an opaque, URL-safe string. */
+export function encodeCursor(cursor: EventCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+/**
+ * Decode an opaque cursor string.  Returns `null` when the value is missing or
+ * malformed so callers can respond with a 400 rather than crashing.
+ */
+export function decodeCursor(raw: string | null | undefined): EventCursor | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(raw, "base64url").toString("utf8"),
+    ) as Partial<EventCursor>;
+    if (
+      typeof parsed.ledger !== "number" ||
+      typeof parsed.tx_hash !== "string" ||
+      typeof parsed.op_index !== "number" ||
+      typeof parsed.event_index !== "number"
+    ) {
+      return null;
+    }
+    return {
+      ledger: parsed.ledger,
+      tx_hash: parsed.tx_hash,
+      op_index: parsed.op_index,
+      event_index: parsed.event_index,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Clamp a requested page size into `[1, MAX_PAGE_LIMIT]`. */
+export function clampPageLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit)) return DEFAULT_PAGE_LIMIT;
+  const n = Math.floor(limit);
+  if (n < 1) return 1;
+  if (n > MAX_PAGE_LIMIT) return MAX_PAGE_LIMIT;
+  return n;
+}
+
+/** A single page of events plus the cursor to fetch the next page. */
+export type EventPage = {
+  events: ParsedEventRow[];
+  /** Cursor to pass as `cursor` for the next page, or null at the end. */
+  nextCursor: string | null;
+};
+
+/** Filters accepted by {@link EventStore.listEventsPage}. */
+export type EventPageFilters = {
+  contract?: string;
+  event_type?: string;
+  fromTimestamp?: number;
+  toTimestamp?: number;
+};
+
 /** Aggregated on-chain job metrics for a single agent (issue #729). */
 export type AgentJobMetrics = {
   agent_id: string;
@@ -317,7 +396,20 @@ export type ReputationRow = {
   score: number;
   breakdown: Record<string, unknown>;
   updated_at: number;
+  /** Version of the scoring algorithm that produced `score` (issue #983). */
+  scoring_version: number;
 };
+
+/** Default scoring version stamped on reputation rows (issue #983). */
+export const DEFAULT_SCORING_VERSION = 1;
+
+/**
+ * Maximum number of events inserted per IMMEDIATE transaction by
+ * {@link EventStore.insertEventsBatch} (issue #982).  Larger batches are
+ * split into chunks of this size so the write lock is never held for an
+ * unbounded amount of time.
+ */
+export const INSERT_BATCH_SIZE = 500;
 
 /** Callback invoked with each freshly inserted event (see issue #719). */
 export type EventEmitHook = (event: InsertEventParams) => void;
@@ -331,6 +423,7 @@ export class EventStore {
   private stmtUpsertReputation: Database.Statement;
   private stmtGetReputation: Database.Statement;
   private stmtGetAllReputations: Database.Statement;
+  private stmtGetReputationVersion: Database.Statement;
   private stmtDeleteFromLedger: Database.Statement;
   private stmtGetCache: Database.Statement;
   private stmtSetCache: Database.Statement;
@@ -356,12 +449,13 @@ export class EventStore {
     `);
 
     this.stmtUpsertReputation = db.prepare(`
-      INSERT INTO agent_reputation (agent_id, score, breakdown, updated_at)
-      VALUES (@agent_id, @score, @breakdown, @updated_at)
+      INSERT INTO agent_reputation (agent_id, score, breakdown, updated_at, scoring_version)
+      VALUES (@agent_id, @score, @breakdown, @updated_at, @scoring_version)
       ON CONFLICT(agent_id) DO UPDATE SET
-        score      = excluded.score,
-        breakdown  = excluded.breakdown,
-        updated_at = excluded.updated_at
+        score           = excluded.score,
+        breakdown       = excluded.breakdown,
+        updated_at      = excluded.updated_at,
+        scoring_version = excluded.scoring_version
     `);
 
     this.stmtGetReputation = db.prepare(
@@ -370,6 +464,10 @@ export class EventStore {
 
     this.stmtGetAllReputations = db.prepare(
       `SELECT * FROM agent_reputation ORDER BY score DESC`,
+    );
+
+    this.stmtGetReputationVersion = db.prepare(
+      `SELECT scoring_version FROM agent_reputation WHERE agent_id = ?`,
     );
 
     this.stmtDeleteFromLedger = db.prepare(
@@ -421,10 +519,14 @@ export class EventStore {
   }
 
   /**
-   * Bulk-insert events inside a single IMMEDIATE transaction.  All rows in the
-   * batch commit atomically — if any insert fails the whole batch is rolled
-   * back.  Using BEGIN IMMEDIATE acquires the write lock up-front, avoiding
-   * deadlocks between concurrent writer processes.
+   * Bulk-insert events inside IMMEDIATE transactions (issue #982).
+   *
+   * Rows are inserted with the prepared `stmtInsert` statement in chunks of at
+   * most {@link INSERT_BATCH_SIZE} events.  Each chunk commits atomically — if
+   * any insert in a chunk fails the whole chunk is rolled back and the error is
+   * re-thrown, so callers observe the same all-or-nothing behaviour per chunk
+   * as before.  Using BEGIN IMMEDIATE acquires the write lock up-front,
+   * avoiding deadlocks between concurrent writer processes.
    */
   insertEventsBatch(events: InsertEventParams[]): void {
     if (events.length === 0) return;
@@ -445,7 +547,11 @@ export class EventStore {
     // better-sqlite3's transaction() uses BEGIN; force IMMEDIATE semantics by
     // taking the write lock before the transaction body runs.
     this.db.pragma("busy_timeout = 5000");
-    run.immediate(events);
+
+    for (let i = 0; i < events.length; i += INSERT_BATCH_SIZE) {
+      const chunk = events.slice(i, i + INSERT_BATCH_SIZE);
+      run.immediate(chunk);
+    }
 
     if (this.emitHook) {
       for (const row of events) {
@@ -515,26 +621,54 @@ export class EventStore {
     });
   }
 
+  /** Alias of {@link getLedgerHash} used by the reorg logic. */
+  getIndexedLedgerHash(): string | null {
+    return this.getLedgerHash();
+  }
+
+  /** Alias of {@link setLedgerHash} used by the reorg logic. */
+  setIndexedLedgerHash(hash: string): void {
+    this.setLedgerHash(hash);
+  }
+
   // ── Reputation API (issue #729) ────────────────────────────────────────────
 
-  /** Insert or update the cached reputation record for an agent. */
+  /**
+   * Insert or update the cached reputation record for an agent.  The
+   * `scoringVersion` is persisted alongside the score so consumers can tell
+   * which algorithm produced it (issue #983).
+   */
   upsertReputation(
     agentId: string,
     score: number,
     breakdown: Record<string, unknown>,
     updatedAt: number = Date.now(),
+    scoringVersion: number = DEFAULT_SCORING_VERSION,
   ): void {
     withSpan("db.agent_reputation.upsert", (span) => {
       span.setAttribute("db.system", "sqlite");
       span.setAttribute("agent.id", agentId);
       span.setAttribute("agent.score", score);
+      span.setAttribute("agent.scoring_version", scoringVersion);
       this.stmtUpsertReputation.run({
         agent_id: agentId,
         score,
         breakdown: JSON.stringify(breakdown),
         updated_at: updatedAt,
+        scoring_version: scoringVersion,
       });
     });
+  }
+
+  /** Returns the stored scoring version for an agent, or null if unknown. */
+  getReputationScoringVersion(agentId: string): number | null {
+    const row = this.stmtGetReputationVersion.get(agentId) as
+      | { scoring_version: number | null }
+      | undefined;
+    if (!row || row.scoring_version === null || row.scoring_version === undefined) {
+      return null;
+    }
+    return row.scoring_version;
   }
 
   /** Fetch a single agent's cached reputation, or null if unknown. */
@@ -556,6 +690,9 @@ export class EventStore {
         score: row.score,
         breakdown: JSON.parse(row.breakdown) as Record<string, unknown>,
         updated_at: row.updated_at,
+        scoring_version:
+          (row as { scoring_version?: number | null }).scoring_version ??
+          DEFAULT_SCORING_VERSION,
       };
     });
   }
@@ -576,6 +713,9 @@ export class EventStore {
         score: row.score,
         breakdown: JSON.parse(row.breakdown) as Record<string, unknown>,
         updated_at: row.updated_at,
+        scoring_version:
+          (row as { scoring_version?: number | null }).scoring_version ??
+          DEFAULT_SCORING_VERSION,
       }));
     });
   }
@@ -896,6 +1036,120 @@ export class EventStore {
         .prepare("SELECT COUNT(*) as c FROM events")
         .get() as { c: number };
       return row.c;
+    });
+  }
+
+  // ── Cursor pagination (issue #978) ─────────────────────────────────────────
+
+  /**
+   * Keyset-paginated event listing.  Always applies a bounded `LIMIT` (clamped
+   * to {@link MAX_PAGE_LIMIT}) and orders by the unique event key
+   * `(ledger, tx_hash, op_index, event_index)` so pages are stable and no
+   * unbounded query is ever issued.
+   */
+  listEventsPage(
+    cursor: EventCursor | null = null,
+    limit?: number,
+    filters: EventPageFilters = {},
+  ): EventPage {
+    return withSpan("db.events.listPage", (span) => {
+      span.setAttribute("db.system", "sqlite");
+      const pageSize = clampPageLimit(limit);
+      span.setAttribute("db.page.limit", pageSize);
+
+      let sql = `SELECT * FROM events WHERE 1 = 1`;
+      const params: (string | number)[] = [];
+
+      if (filters.contract !== undefined) {
+        sql += " AND contract = ?";
+        params.push(filters.contract);
+      }
+      if (filters.event_type !== undefined) {
+        sql += " AND event_type = ?";
+        params.push(filters.event_type);
+      }
+      if (filters.fromTimestamp !== undefined) {
+        sql += " AND timestamp >= ?";
+        params.push(filters.fromTimestamp);
+      }
+      if (filters.toTimestamp !== undefined) {
+        sql += " AND timestamp <= ?";
+        params.push(filters.toTimestamp);
+      }
+      if (cursor) {
+        sql += ` AND (
+          ledger > ?
+          OR (ledger = ? AND COALESCE(tx_hash, '') > ?)
+          OR (ledger = ? AND COALESCE(tx_hash, '') = ? AND COALESCE(op_index, 0) > ?)
+          OR (ledger = ? AND COALESCE(tx_hash, '') = ? AND COALESCE(op_index, 0) = ? AND COALESCE(event_index, 0) > ?)
+        )`;
+        params.push(
+          cursor.ledger,
+          cursor.ledger,
+          cursor.tx_hash,
+          cursor.ledger,
+          cursor.tx_hash,
+          cursor.op_index,
+          cursor.ledger,
+          cursor.tx_hash,
+          cursor.op_index,
+          cursor.event_index,
+        );
+      }
+
+      // Fetch one extra row to determine whether another page exists.
+      sql += ` ORDER BY ledger ASC, COALESCE(tx_hash, '') ASC,
+               COALESCE(op_index, 0) ASC, COALESCE(event_index, 0) ASC
+               LIMIT ?`;
+      params.push(pageSize + 1);
+
+      const rows = this.db.prepare(sql).all(...params) as EventRow[];
+      const hasMore = rows.length > pageSize;
+      const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
+
+      let nextCursor: string | null = null;
+      if (hasMore && pageRows.length > 0) {
+        const last = pageRows[pageRows.length - 1];
+        nextCursor = encodeCursor({
+          ledger: last.ledger,
+          tx_hash: last.tx_hash ?? "",
+          op_index: last.op_index ?? 0,
+          event_index: last.event_index ?? 0,
+        });
+      }
+
+      span.setAttribute("db.rows.count", pageRows.length);
+      return { events: pageRows.map(parseRow), nextCursor };
+    });
+  }
+
+  /**
+   * Fetch a single job's events by job id, bounded by `limit` (clamped to
+   * {@link MAX_PAGE_LIMIT}).  Returns `null` when no events reference the job.
+   */
+  getJobById(
+    jobId: string | number,
+    limit?: number,
+  ): { job_id: string; events: ParsedEventRow[] } | null {
+    return withSpan("db.events.getJobById", (span) => {
+      span.setAttribute("db.system", "sqlite");
+      span.setAttribute("job.id", String(jobId));
+      const pageSize = clampPageLimit(limit);
+      const id = String(jobId);
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM events
+           WHERE json_extract(payload, '$.job_id') = ?
+              OR json_extract(payload, '$.jobId')  = ?
+              OR json_extract(payload, '$.job')    = ?
+           ORDER BY ledger ASC, COALESCE(tx_hash, '') ASC,
+                    COALESCE(op_index, 0) ASC, COALESCE(event_index, 0) ASC
+           LIMIT ?`,
+        )
+        .all(id, id, id, pageSize) as EventRow[];
+      if (rows.length === 0) return null;
+      span.setAttribute("db.rows.count", rows.length);
+      return { job_id: id, events: rows.map(parseRow) };
     });
   }
 }

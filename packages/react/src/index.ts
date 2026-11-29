@@ -11,11 +11,21 @@ export { useAsync } from './hooks/useAsync';
 export { useAgent, clearAgentCache } from './hooks/useAgent';
 export type { UseAgentOptions, UseAgentResult } from './hooks/useAgent';
 
+export { useAgents } from './hooks/useAgents';
+export type { UseAgentsOptions, UseAgentsResult } from './hooks/useAgents';
+
 export { useJob, clearJobCache, isTerminalJobStatus, parseJobId } from './hooks/useJob';
 export type { UseJobOptions, UseJobResult } from './hooks/useJob';
 
 export { useCreateJob } from './hooks/useCreateJob';
 export type { UseCreateJobResult } from './hooks/useCreateJob';
+
+export { useTransaction } from './hooks/useTransaction';
+export type {
+  TransactionStatus,
+  UseTransactionResult,
+  UseTransactionOptions,
+} from './hooks/useTransaction';
 
 export { useCommerce } from './hooks/useCommerce';
 export type {
@@ -61,3 +71,19 @@ export type { EscrowStepperProps } from './components/EscrowStepper';
 // Wallet connect button component and its props.
 export { WalletConnectButton } from './components/WalletConnectButton';
 export type { WalletConnectButtonProps } from './components/WalletConnectButton';
+
+// Optional TanStack Query adapter (also available via '@bear-protocol/react/query').
+export {
+  jobKeys,
+  agentKeys,
+  invalidateJob,
+  invalidateAgent,
+  useJobQuery,
+  useAgentQuery,
+} from './query';
+export type {
+  UseJobQueryOptions,
+  UseJobQueryResult,
+  UseAgentQueryOptions,
+  UseAgentQueryResult,
+} from './query';

@@ -92,16 +92,72 @@ export function parseEventTopicHeader(
 }
 
 /**
+ * Extracts the operation index and event index from a raw Soroban event.
+ *
+ * Soroban event ids have the shape
+ *   `<toid>-<eventIndex>`  (e.g. `0000000000000000000-0000000000`)
+ * where the leading component is the 64-bit "total order id" encoding the
+ * ledger sequence, transaction order and operation index. The trailing
+ * component is the index of the event within its transaction/operation.
+ *
+ * Both values are needed to build the idempotency key
+ * `(ledger, tx_hash, op_index, event_index)`. When the id cannot be parsed
+ * we fall back to the event's position in the response batch so the key is
+ * still populated (and stable for a given ledger range).
+ */
+function parseEventIndexes(
+  event: StellarRpc.Api.EventResponse,
+  fallbackIndex: number,
+): { opIndex: number; eventIndex: number } {
+  const raw = (event as Record<string, unknown>).id;
+  if (typeof raw === "string" && raw.length > 0) {
+    const dash = raw.lastIndexOf("-");
+    if (dash > 0) {
+      const toidPart = raw.slice(0, dash);
+      const eventPart = raw.slice(dash + 1);
+      const eventIndex = Number.parseInt(eventPart, 10);
+      if (Number.isFinite(eventIndex)) {
+        // The low 32 bits of the toid hold the operation index.
+        const toid = Number.parseInt(toidPart, 10);
+        const opIndex = Number.isFinite(toid)
+          ? toid % 0x1_0000_0000
+          : fallbackIndex;
+        return { opIndex, eventIndex };
+      }
+    }
+  }
+
+  // Fallback: derive a deterministic index from the batch position.
+  const explicitOp = (event as Record<string, unknown>).operationIndex;
+  const explicitEvent = (event as Record<string, unknown>).eventIndex;
+  return {
+    opIndex:
+      typeof explicitOp === "number" && Number.isInteger(explicitOp)
+        ? explicitOp
+        : 0,
+    eventIndex:
+      typeof explicitEvent === "number" && Number.isInteger(explicitEvent)
+        ? explicitEvent
+        : fallbackIndex,
+  };
+}
+
+/**
  * Converts a raw Soroban event into the InsertEventParams format.
  * The full event is stored as a JSON blob in `payload` so no information
  * is lost and new fields can be queried without schema migrations.
+ *
+ * `fallbackIndex` is the event's position within the fetched batch and is
+ * only used when the RPC event id cannot be parsed.
  */
 function toInsertParams(
   event: StellarRpc.Api.EventResponse,
   ledgerCloseTime: number,
+  fallbackIndex = 0,
 ): InsertEventParams {
   const topics = event.topic ?? [];
   const header = parseEventTopicHeader(topics);
+  const { opIndex, eventIndex } = parseEventIndexes(event, fallbackIndex);
 
   const payload: Record<string, unknown> = {
     topics: topics,
@@ -117,6 +173,9 @@ function toInsertParams(
     timestamp: ledgerCloseTime,
     contract: event.contractId ?? "",
     event_type: header?.eventName ?? "Unknown",
+    tx_hash: event.txHash ?? "",
+    op_index: opIndex,
+    event_index: eventIndex,
     payload,
   };
 }
@@ -134,6 +193,12 @@ export type PollerOptions = {
   eventHub?: EventHub;
   /** Max number of ledgers to walk back when resolving a reorg. Default: 64 */
   maxReorgDepth?: number;
+  /**
+   * Number of ledgers that must be finalized before events are processed.
+   * Events are only ingested once `ledger <= latestLedger - confirmationDepth`.
+   * Default: 5
+   */
+  confirmationDepth?: number;
 };
 
 /** Event types that affect an agent's reputation score. */
@@ -166,6 +231,7 @@ export class SorobanEventPoller {
   private readonly reputation: ReputationEngine | null;
   private readonly eventHub: EventHub | null;
   private readonly maxReorgDepth: number;
+  private readonly confirmationDepth: number;
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
@@ -188,6 +254,7 @@ export class SorobanEventPoller {
     this.reputation = opts.reputation ?? null;
     this.eventHub = opts.eventHub ?? null;
     this.maxReorgDepth = opts.maxReorgDepth ?? 64;
+    this.confirmationDepth = Math.max(0, opts.confirmationDepth ?? 5);
   }
 
   private log(msg: string): void {
@@ -197,6 +264,17 @@ export class SorobanEventPoller {
   /** Number of chain reorganizations detected since construction. */
   getReorgCount(): number {
     return this.reorgCount;
+  }
+
+  /** Last ledger persisted by the poller, or null if nothing indexed yet. */
+  getLastIndexedLedger(): number | null {
+    return this.store.getLastIndexedLedger();
+  }
+
+  /** Current chain tip as reported by Soroban RPC. */
+  async getLatestLedger(): Promise<number> {
+    const res = await this.rpc.getLatestLedger();
+    return res.sequence;
   }
 
   /**
@@ -227,6 +305,9 @@ export class SorobanEventPoller {
    * Returns the ledger to resume from. On mismatch, purges orphaned events,
    * rewinds the watermark to the last verified ancestor and returns that
    * ancestor so the next poll re-ingests from the common fork point.
+   *
+   * Verification checks both the stored hash of the last indexed ledger and
+   * the `previous_ledger_hash` continuity of the ledger that follows it.
    */
   private async detectAndRecoverReorg(): Promise<number> {
     const last = this.store.getLastIndexedLedger();
@@ -245,7 +326,15 @@ export class SorobanEventPoller {
       return last + 1;
     }
 
-    if (header.hash === storedHash) {
+    // Verify prev-hash continuity: the ledger after `last` must point back
+    // to the stored hash of `last`. Only possible when a header is available.
+    let continuityBroken = false;
+    const nextHeader = await this.fetchLedgerHash(last + 1);
+    if (nextHeader.hash && nextHeader.previousLedgerHash) {
+      continuityBroken = nextHeader.previousLedgerHash !== storedHash;
+    }
+
+    if (header.hash === storedHash && !continuityBroken) {
       return last + 1;
     }
 
@@ -301,8 +390,8 @@ export class SorobanEventPoller {
     if (!this.reputation) return;
 
     const agents = new Set<string>();
-    for (const ev of events) {
-      const params = toInsertParams(ev, 0);
+    for (const [index, ev] of events.entries()) {
+      const params = toInsertParams(ev, 0, index);
       if (!REPUTATION_EVENT_TYPES.has(params.event_type)) continue;
       const agentId = extractAgentId(ev);
       if (agentId) agents.add(agentId);
@@ -350,12 +439,18 @@ export class SorobanEventPoller {
           }
         },
       );
-      if (fromLedger > latest.sequence) {
-        this.log(`Up to date at ledger ${latest.sequence}`);
+      // Only process ledgers that have reached the confirmation depth.
+      const confirmedLedger = latest.sequence - this.confirmationDepth;
+      if (fromLedger > confirmedLedger) {
+        this.log(
+          `Waiting for confirmations: from=${fromLedger} confirmed=${confirmedLedger} latest=${latest.sequence}`,
+        );
         return;
       }
 
       // Collect all events for this ledger across contracts before writing.
+      // Events are flushed in a single batched insert (insertEventsBatch) so
+      // the whole confirmed range is persisted atomically.
       const allInserts: InsertEventParams[] = [];
 
       // Query each contract separately to stay within RPC limits
@@ -393,17 +488,24 @@ export class SorobanEventPoller {
 
           // Soroban getEvents returns ledger close times via the `ledgerClosedAt` field;
           // fall back to current time when unavailable (e.g. in tests).
-          const inserts: InsertEventParams[] = response.events.map((ev) => {
-            const closeTime =
-              typeof (ev as Record<string, unknown>).ledgerClosedAt === "string"
-                ? Math.floor(
-                    new Date(
-                      (ev as Record<string, unknown>).ledgerClosedAt as string,
-                    ).getTime() / 1000,
-                  )
-                : Math.floor(Date.now() / 1000);
-            return toInsertParams(ev as StellarRpc.Api.EventResponse, closeTime);
-          });
+          const inserts: InsertEventParams[] = response.events.map(
+            (ev, index) => {
+              const closeTime =
+                typeof (ev as Record<string, unknown>).ledgerClosedAt ===
+                "string"
+                  ? Math.floor(
+                      new Date(
+                        (ev as Record<string, unknown>).ledgerClosedAt as string,
+                      ).getTime() / 1000,
+                    )
+                  : Math.floor(Date.now() / 1000);
+              return toInsertParams(
+                ev as StellarRpc.Api.EventResponse,
+                closeTime,
+                index,
+              );
+            },
+          );
 
           // Collect events across all contracts so the whole ledger batch is
           // persisted atomically in a single IMMEDIATE transaction below.
@@ -421,14 +523,16 @@ export class SorobanEventPoller {
 
       // Persist the entire ledger batch (events + watermark) atomically.
       // If anything fails, neither the events nor the watermark advance.
-      const latestHash = await this.fetchLedgerHash(latest.sequence);
+      // The watermark is the last *confirmed* ledger so reorg detection
+      // always verifies a finalized hash.
+      const confirmedHash = await this.fetchLedgerHash(confirmedLedger);
       this.store.insertEventsBatch(
         allInserts,
-        latest.sequence,
-        latestHash.hash ?? undefined,
+        confirmedLedger,
+        confirmedHash.hash ?? undefined,
       );
       this.log(
-        `Indexed ${allInserts.length} events across ${this.contracts.length} contract(s) up to ledger ${latest.sequence}`,
+        `Indexed ${allInserts.length} events across ${this.contracts.length} contract(s) up to confirmed ledger ${confirmedLedger}`,
       );
 
       // Broadcast newly indexed events to SSE/WebSocket subscribers.
@@ -445,7 +549,9 @@ export class SorobanEventPoller {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    this.log("Starting event poller…");
+    this.log(
+      `Starting event poller (confirmationDepth=${this.confirmationDepth})…`,
+    );
 
     const tick = async () => {
       if (!this.running) return;
