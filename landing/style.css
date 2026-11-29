@@ -109,15 +109,13 @@ button {
 .logo-mark {
   width: 32px;
   height: 32px;
-  background: var(--logo-yellow);
-  color: #000;
-  font-family: Georgia, serif;
-  font-weight: 700;
-  font-size: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 6px;
+}
+.logo-mark img {
+  display: block;
+  border-radius: 8px;
 }
 .logo-text {
   font-family: Georgia, serif;

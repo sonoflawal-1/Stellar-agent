@@ -174,17 +174,14 @@ textarea:focus-visible,
 .logo-mark {
   width: 34px;
   height: 34px;
-  background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
-  color: #0a0a0a;
-  font-family: "Dancing Script", cursive;
-  font-weight: 700;
-  font-size: 21px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
   transition: transform 0.3s var(--ease);
-  box-shadow: 0 2px 12px rgba(251, 191, 36, 0.2);
+}
+.logo-mark img {
+  display: block;
+  border-radius: 9px;
 }
 .logo:hover .logo-mark {
   transform: rotate(-8deg) scale(1.08);

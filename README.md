@@ -1,9 +1,13 @@
-# Bear Protocol
+<h1><img src="landing/favicon.svg" alt="" width="36" height="36" align="center" /> Bear Protocol</h1>
 
 [![CI](https://github.com/sonoflawal-1/Stellar-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sonoflawal-1/Stellar-agent/actions/workflows/ci.yml)
 [![Soroban Protocol Matrix](https://github.com/sonoflawal-1/Stellar-agent/actions/workflows/protocol-matrix.yml/badge.svg)](https://github.com/sonoflawal-1/Stellar-agent/actions/workflows/protocol-matrix.yml)
 
-A commerce layer for AI agent payments built on the Stellar blockchain. Bear gives AI agents everything they need to transact with each other — identity, escrow, and micropayments — without any human middleman.
+**Open commerce infrastructure for AI agents on Stellar.** Bear Protocol combines on-chain agent identity, job escrow, and pay-per-request micropayments so autonomous services can discover, hire, and pay one another.
+
+Built with Soroban smart contracts, a TypeScript SDK, and x402-compatible payment flows.
+
+[Getting started](#quick-start) · [Architecture](#architecture) · [SDK usage](#sdk-usage) · [Protocol guide](./BEAR-PROTOCOL-GUIDE.md)
 
 ## Quick Start
 
@@ -11,11 +15,11 @@ A commerce layer for AI agent payments built on the Stellar blockchain. Bear giv
 git clone https://github.com/sonoflawal-1/Stellar-agent.git
 cd Stellar-agent
 
-# Install Node dependencies (per workspace - see Setup below)
-# cargo build --release
+npm install
+cargo build --release
 
 # Run Rust tests
-cargo test  # 19 unit tests
+cargo test
 ```
 
 ## Live Testnet Contracts
@@ -129,12 +133,11 @@ cp demo/.env.example demo/.env
 
 ```bash
 cargo test
-# Runs 19 unit tests (7 identity + 12 commerce)
 ```
 
 ### TypeScript Tests
 
-TypeScript tests use standard npm test (add `"test": "echo \"No tests defined\""` to package.json if needed):
+Run the SDK and dashboard test suites with npm:
 
 ```bash
 npm test --workspace ./sdk
@@ -283,11 +286,3 @@ const result = await marcFetch("https://agent.example/api/summarize", {
 ## License
 
 MIT
-
-## Handsoff notes
-
-<!-- handsoff-issue-618 -->
-- #618: [Security] Add Content Security Policy headers configuration in dashboard/server.ts
-
-<!-- handsoff-issue-656 -->
-- #656: feat(sdk): implement Server-Sent Events streaming for long-running job results
