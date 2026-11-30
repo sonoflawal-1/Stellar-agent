@@ -11,7 +11,9 @@ pub enum Error {
     InvalidParties = 2,
     /// The contract is paused; no state-changing operations are allowed.
     ContractPaused = 3,
-    // 4 and 5 are reserved for future use.
+    // 4 reserved for future use.
+    /// The proposed new deadline exceeds the maximum allowed extension cap.
+    ExtensionTooLong = 5,
     /// Caller is not the job's client.
     NotClient = 6,
     /// Caller is not the job's provider.
@@ -20,6 +22,12 @@ pub enum Error {
     NotEvaluator = 8,
     /// Caller is not the contract admin.
     NotAdmin = 9,
+    /// The caller is not a party to this job (not client or provider).
+    NotParty = 10,
+    /// There is no pending extension proposal to accept.
+    NoPendingProposal = 11,
+    /// The accepting party is the same as the proposing party.
+    AlreadyProposed = 12,
 }
 
 /// Lifecycle states for a job escrow.
@@ -84,6 +92,23 @@ pub struct Job {
     /// #23 — fee_bps snapshotted at job creation so admin changes to the
     /// global fee rate do not retroactively affect already-funded jobs.
     pub fee_bps: u32,
+    /// #928 — optional deadline (Unix timestamp). Zero means no explicit
+    /// deadline; the standard `REFUND_TIMEOUT_SECS` window applies.
+    /// Set by mutual consent via `propose_extension` / `accept_extension`.
+    pub deadline: u64,
+}
+
+/// #928 — Pending extension proposal stored per job.
+///
+/// Only one proposal may be live at a time. When the other party calls
+/// `accept_extension`, this record is consumed and `job.deadline` is updated.
+#[contracttype]
+#[derive(Clone)]
+pub struct ExtensionProposal {
+    /// The party that submitted the proposal (client or provider).
+    pub proposer: Address,
+    /// The new deadline (Unix timestamp) being proposed.
+    pub new_deadline: u64,
 }
 
 #[contracttype]
@@ -96,12 +121,17 @@ enum DataKey {
     Version,
     /// #29 — emergency pause flag. Stored as bool; absent == not paused.
     Paused,
+    /// #928 — pending deadline-extension proposal for a job.
+    ExtensionProposal(u64),
 }
 
 const DEFAULT_FEE_BPS: u32 = 100; // 1%
 const MAX_FEE_BPS: u32 = 500; // 5% hard cap
 const BPS_DENOM: i128 = 10_000;
 const REFUND_TIMEOUT_SECS: u64 = 7 * 24 * 3600; // 7 days
+/// #928 — maximum amount of time a deadline may be extended from the moment
+/// the proposal is made. Hard cap of 365 days prevents indefinite escrow lock.
+const MAX_EXTENSION_SECS: u64 = 365 * 24 * 3600; // 365 days
 /// #25 — minimum budget to prevent zero/dust jobs that waste storage and spam events.
 const MIN_BUDGET: i128 = 1;
 /// #619 — maximum deliverable URI length to prevent storage griefing.
@@ -174,6 +204,35 @@ pub struct JobDisputed {
     pub client: Address,
     pub job_id: u64,
     pub timestamp: u64,
+}
+
+/// Emitted when a provider claims payout after the evaluator timeout expires.
+#[contractevent]
+pub struct JobExpired {
+    #[topic]
+    pub provider: Address,
+    pub job_id: u64,
+    pub payout: i128,
+    pub fee: i128,
+    pub timestamp: u64,
+}
+
+/// #928 — Emitted when a party proposes a deadline extension.
+#[contractevent]
+pub struct ExtensionProposed {
+    #[topic]
+    pub job_id: u64,
+    pub proposer: Address,
+    pub new_deadline: u64,
+}
+
+/// #928 — Emitted when the other party accepts a proposed deadline extension.
+#[contractevent]
+pub struct ExtensionAccepted {
+    #[topic]
+    pub job_id: u64,
+    pub acceptor: Address,
+    pub new_deadline: u64,
 }
 
 /// Emitted when the contract is emergency-paused.
@@ -445,6 +504,7 @@ impl AgenticCommerceContract {
             created_at: now,
             updated_at: now,
             fee_bps: snapshotted_fee_bps, // #23
+            deadline: 0, // #928 — no explicit deadline; timeout uses REFUND_TIMEOUT_SECS
         };
         env.storage().persistent().set(&DataKey::Job(next), &job);
         env.storage().instance().set(&DataKey::NextId, &(next + 1));
@@ -773,7 +833,14 @@ impl AgenticCommerceContract {
             panic!("invalid status");
         }
         let now = env.ledger().timestamp();
-        if now < job.funded_at + REFUND_TIMEOUT_SECS {
+        // #928 — if a deadline was agreed by both parties use it; otherwise
+        // fall back to the original REFUND_TIMEOUT_SECS window.
+        let expiry = if job.deadline > 0 {
+            job.deadline
+        } else {
+            job.funded_at + REFUND_TIMEOUT_SECS
+        };
+        if now < expiry {
             panic!("timeout not reached");
         }
         // Refund only the net (unreleased) portion to avoid over-transfer.
@@ -814,9 +881,16 @@ impl AgenticCommerceContract {
             panic!("invalid status");
         }
         let now = env.ledger().timestamp();
+        // #928 — if a deadline was agreed by both parties use it; otherwise
+        // fall back to the original REFUND_TIMEOUT_SECS window from submission.
+        let expiry = if job.deadline > 0 {
+            job.deadline
+        } else {
+            job.updated_at + REFUND_TIMEOUT_SECS
+        };
         // `updated_at` is set to the submission time by `submit()` and does
         // not change again while status remains `Submitted`.
-        if now < job.updated_at + REFUND_TIMEOUT_SECS {
+        if now < expiry {
             panic!("timeout not reached");
         }
         // #28 — overflow-safe fee: divide first, then multiply.
@@ -845,6 +919,141 @@ impl AgenticCommerceContract {
             timestamp: now,
         }
         .publish(&env);
+    }
+
+    // -----------------------------------------------------------------------
+    // #928 — Deadline extension by mutual consent
+    // -----------------------------------------------------------------------
+
+    /// Either the client or the provider may propose a new deadline for the
+    /// job.  The proposed `new_deadline` must be a future Unix timestamp and
+    /// must not exceed `MAX_EXTENSION_SECS` from the moment of the proposal.
+    ///
+    /// Only one proposal may be live per job at a time.  Calling this again
+    /// overwrites any previous proposal (from either party), allowing either
+    /// side to revise their offer.
+    ///
+    /// The job must be in `Funded` or `Submitted` state; proposals on
+    /// completed, cancelled, or disputed jobs are rejected.
+    ///
+    /// # Errors
+    /// - `NotParty` (#10)   — caller is neither client nor provider.
+    /// - `ExtensionTooLong` (#5) — `new_deadline` is more than
+    ///   `MAX_EXTENSION_SECS` seconds after the current ledger time.
+    pub fn propose_extension(env: Env, caller: Address, job_id: u64, new_deadline: u64) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let job: Job = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Job(job_id))
+            .unwrap_or_else(|| panic!("job not found"));
+
+        // Only client or provider may propose.
+        if caller != job.client && caller != job.provider {
+            panic_with_error!(&env, Error::NotParty);
+        }
+
+        // Job must still be active.
+        if job.status != JobStatus::Funded && job.status != JobStatus::Submitted {
+            panic!("invalid status");
+        }
+
+        let now = env.ledger().timestamp();
+
+        // new_deadline must be in the future.
+        if new_deadline <= now {
+            panic!("deadline must be in the future");
+        }
+
+        // Cap: new_deadline cannot be more than MAX_EXTENSION_SECS from now.
+        if new_deadline > now + MAX_EXTENSION_SECS {
+            panic_with_error!(&env, Error::ExtensionTooLong);
+        }
+
+        let proposal = ExtensionProposal {
+            proposer: caller.clone(),
+            new_deadline,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::ExtensionProposal(job_id), &proposal);
+
+        ExtensionProposed {
+            job_id,
+            proposer: caller,
+            new_deadline,
+        }
+        .publish(&env);
+    }
+
+    /// The party that did *not* propose the extension accepts it.  This
+    /// updates `job.deadline` to the agreed value and clears the proposal.
+    ///
+    /// Both signatures are required for the deadline to change: the proposer's
+    /// signature was captured in `propose_extension`; the acceptor's signature
+    /// is required here.
+    ///
+    /// # Errors
+    /// - `NotParty` (#10)         — caller is neither client nor provider.
+    /// - `NoPendingProposal` (#11) — no proposal exists for this job.
+    /// - `AlreadyProposed` (#12)   — caller is the same party that proposed.
+    pub fn accept_extension(env: Env, caller: Address, job_id: u64) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+
+        let mut job: Job = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Job(job_id))
+            .unwrap_or_else(|| panic!("job not found"));
+
+        // Only client or provider may accept.
+        if caller != job.client && caller != job.provider {
+            panic_with_error!(&env, Error::NotParty);
+        }
+
+        // Job must still be active.
+        if job.status != JobStatus::Funded && job.status != JobStatus::Submitted {
+            panic!("invalid status");
+        }
+
+        // Load the pending proposal.
+        let proposal: ExtensionProposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ExtensionProposal(job_id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NoPendingProposal));
+
+        // The acceptor must be the *other* party.
+        if caller == proposal.proposer {
+            panic_with_error!(&env, Error::AlreadyProposed);
+        }
+
+        // Apply the new deadline.
+        job.deadline = proposal.new_deadline;
+        job.updated_at = env.ledger().timestamp();
+        env.storage().persistent().set(&DataKey::Job(job_id), &job);
+
+        // Consume the proposal so it cannot be accepted a second time.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ExtensionProposal(job_id));
+
+        ExtensionAccepted {
+            job_id,
+            acceptor: caller,
+            new_deadline: job.deadline,
+        }
+        .publish(&env);
+    }
+
+    /// Read-only: return the pending extension proposal for a job, if any.
+    pub fn get_extension_proposal(env: Env, job_id: u64) -> Option<ExtensionProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ExtensionProposal(job_id))
     }
 
     /// Read-only: returns true if the contract is currently paused.

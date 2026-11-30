@@ -1,5 +1,5 @@
 use super::*;
-use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
 use soroban_sdk::{Address, BytesN, Env, Event, String};
 
@@ -128,7 +128,7 @@ fn create_job_transfers_budget_into_escrow() {
     // for this contract rather than asserting the entire list length.
     let all_events = env.events().all().filter_by_contract(&contract_id);
     assert_eq!(
-        all_events.last().unwrap(),
+        *all_events.events().last().unwrap(),
         expected_event.to_xdr(&env, &contract_id),
     );
 
@@ -170,7 +170,7 @@ fn submit_flips_status_and_records_deliverable() {
     // `init()` emits `Initialized` so we verify the last event only.
     let all_events = env.events().all().filter_by_contract(&client.address);
     assert_eq!(
-        all_events.last().unwrap(),
+        *all_events.events().last().unwrap(),
         expected_event.to_xdr(&env, &client.address),
     );
 
@@ -258,7 +258,7 @@ fn complete_splits_payout_99_1_between_provider_and_treasury() {
     // `init()` emits `Initialized` so we verify the last event only.
     let all_events = env.events().all().filter_by_contract(&client.address);
     assert_eq!(
-        all_events.last().unwrap(),
+        *all_events.events().last().unwrap(),
         expected_event.to_xdr(&env, &client.address),
     );
 
@@ -322,7 +322,7 @@ fn cancel_refunds_buyer_when_not_yet_submitted() {
     // `init()` emits `Initialized` so we verify the last event only.
     let all_events = env.events().all().filter_by_contract(&client.address);
     assert_eq!(
-        all_events.last().unwrap(),
+        *all_events.events().last().unwrap(),
         expected_event.to_xdr(&env, &client.address),
     );
 
@@ -514,7 +514,7 @@ fn init_emits_initialized_event() {
     };
     let all_events = env.events().all().filter_by_contract(&contract_id);
     assert_eq!(
-        all_events.last().unwrap(),
+        *all_events.events().last().unwrap(),
         expected.to_xdr(&env, &contract_id),
     );
 }
@@ -927,4 +927,353 @@ fn upgrade_panics_when_not_initialized() {
     let admin = Address::generate(&env);
     let fake_hash: BytesN<32> = BytesN::from_array(&env, &[0u8; 32]);
     client.upgrade(&admin, &fake_hash);
+}
+
+// ===========================================================================
+// #928 — Deadline extension by mutual consent
+// ===========================================================================
+
+fn setup_job<'a>(
+    env: &Env,
+    client: &AgenticCommerceContractClient<'a>,
+    admin: &Address,
+) -> (Address, Address, Address, u64) {
+    let buyer = Address::generate(env);
+    let seller = Address::generate(env);
+    let (token_addr, _token, stellar_token) = deploy_token(env, admin);
+    stellar_token.mint(&buyer, &1_000_000);
+    let id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(env, "job"),
+    );
+    (buyer, seller, token_addr, id)
+}
+
+/// Client proposes an extension; proposal is stored and event emitted.
+#[test]
+fn propose_extension_by_client_stores_proposal_and_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let new_deadline = env.ledger().timestamp() + 14 * 24 * 3600; // 14 days from now
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+
+    // Check event immediately after the state-changing call, before any reads.
+    // env.events().all() returns events only from the most-recent invocation.
+    let expected = ExtensionProposed {
+        job_id,
+        proposer: buyer.clone(),
+        new_deadline,
+    };
+    let all_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(
+        *all_events.events().last().unwrap(),
+        expected.to_xdr(&env, &client.address),
+    );
+
+    // Now verify the proposal was stored.
+    let proposal = client.get_extension_proposal(&job_id).unwrap();
+    assert_eq!(proposal.proposer, buyer);
+    assert_eq!(proposal.new_deadline, new_deadline);
+}
+
+/// Provider proposes an extension; proposal is stored correctly.
+#[test]
+fn propose_extension_by_provider_stores_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (_buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let new_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    client.propose_extension(&seller, &job_id, &new_deadline);
+
+    let proposal = client.get_extension_proposal(&job_id).unwrap();
+    assert_eq!(proposal.proposer, seller);
+    assert_eq!(proposal.new_deadline, new_deadline);
+}
+
+/// Both parties must sign: provider proposes, client accepts.
+/// job.deadline must be updated and the proposal consumed.
+#[test]
+fn accept_extension_updates_deadline_and_clears_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let new_deadline = env.ledger().timestamp() + 30 * 24 * 3600; // 30 days
+    // Provider proposes.
+    client.propose_extension(&seller, &job_id, &new_deadline);
+    // Client accepts.
+    client.accept_extension(&buyer, &job_id);
+
+    // Check event immediately after accept_extension, before any reads.
+    let expected_ev = ExtensionAccepted {
+        job_id,
+        acceptor: buyer.clone(),
+        new_deadline,
+    };
+    let all_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(
+        *all_events.events().last().unwrap(),
+        expected_ev.to_xdr(&env, &client.address),
+    );
+
+    // Deadline must be updated on the job.
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.deadline, new_deadline);
+
+    // Proposal must be cleared.
+    assert!(client.get_extension_proposal(&job_id).is_none());
+}
+
+/// Client proposes, provider accepts — same acceptance path.
+#[test]
+fn accept_extension_by_provider_works() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let new_deadline = env.ledger().timestamp() + 10 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+    client.accept_extension(&seller, &job_id);
+
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.deadline, new_deadline);
+    assert!(client.get_extension_proposal(&job_id).is_none());
+}
+
+/// A third party that is not client or provider cannot propose.
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn propose_extension_rejects_non_party() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (_buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let mallory = Address::generate(&env);
+    let new_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    client.propose_extension(&mallory, &job_id, &new_deadline);
+}
+
+/// A third party cannot accept.
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn accept_extension_rejects_non_party() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let new_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+
+    let mallory = Address::generate(&env);
+    client.accept_extension(&mallory, &job_id);
+}
+
+/// The proposer cannot also be the acceptor.
+#[test]
+#[should_panic(expected = "Error(Contract, #12)")]
+fn accept_extension_rejects_same_party_as_proposer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let new_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+    // buyer proposed — buyer cannot also accept
+    client.accept_extension(&buyer, &job_id);
+}
+
+/// Accepting when no proposal exists panics with NoPendingProposal.
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn accept_extension_panics_when_no_proposal_exists() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    // No proposal was ever made.
+    client.accept_extension(&buyer, &job_id);
+}
+
+/// Proposing a deadline in the past must panic.
+#[test]
+#[should_panic(expected = "deadline must be in the future")]
+fn propose_extension_rejects_past_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    // Set clock forward a bit, then propose a deadline before it.
+    env.ledger().with_mut(|li| li.timestamp = 10_000);
+    client.propose_extension(&buyer, &job_id, &5_000u64); // 5000 < 10000
+}
+
+/// Proposing a deadline beyond the 365-day cap must panic with ExtensionTooLong.
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn propose_extension_rejects_deadline_beyond_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    // 365 days + 1 second past now — must exceed the cap.
+    let over_cap = env.ledger().timestamp() + 365 * 24 * 3600 + 1;
+    client.propose_extension(&buyer, &job_id, &over_cap);
+}
+
+/// After both parties agree, claim_refund uses the new deadline instead of the
+/// default 7-day timeout.  The client can claim a refund once the agreed
+/// deadline has passed.
+#[test]
+fn claim_refund_uses_agreed_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    // Both parties agree on a 14-day deadline.
+    let new_deadline = env.ledger().timestamp() + 14 * 24 * 3600;
+    client.propose_extension(&seller, &job_id, &new_deadline);
+    client.accept_extension(&buyer, &job_id);
+
+    // Before the deadline — must still panic.
+    env.ledger()
+        .with_mut(|li| li.timestamp = new_deadline - 1);
+
+    // Job's deadline field must equal the agreed value.
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.deadline, new_deadline);
+
+    // After the deadline — claim_refund should succeed.
+    env.ledger().with_mut(|li| li.timestamp = new_deadline + 1);
+    client.claim_refund(&buyer, &job_id);
+
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.status, JobStatus::Cancelled);
+}
+
+/// After both parties agree, claim_expired uses the new deadline.
+/// The provider can claim payout once the agreed deadline has passed.
+#[test]
+fn claim_expired_uses_agreed_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    // Provider submits first.
+    client.submit(
+        &seller,
+        &job_id,
+        &String::from_str(&env, "ipfs://work.json"),
+    );
+
+    // Both parties agree on a 21-day deadline from now.
+    let now = env.ledger().timestamp();
+    let new_deadline = now + 21 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+    client.accept_extension(&seller, &job_id);
+
+    // Job's deadline field must reflect the agreement.
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.deadline, new_deadline);
+
+    // After the agreed deadline — provider can claim.
+    env.ledger().with_mut(|li| li.timestamp = new_deadline + 1);
+    client.claim_expired(&seller, &job_id);
+
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+}
+
+/// A proposal on a completed job must be rejected with "invalid status".
+#[test]
+#[should_panic(expected = "invalid status")]
+fn propose_extension_rejects_completed_job() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    client.submit(&seller, &job_id, &String::from_str(&env, "work"));
+    client.complete(&buyer, &job_id);
+
+    let new_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+}
+
+/// A proposal on a cancelled job must be rejected with "invalid status".
+#[test]
+#[should_panic(expected = "invalid status")]
+fn propose_extension_rejects_cancelled_job() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    client.cancel(&buyer, &job_id);
+
+    let new_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+}
+
+/// Re-proposing overwrites the previous proposal (same proposer, new value).
+#[test]
+fn propose_extension_overwrites_previous_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (buyer, _seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    let first_deadline = env.ledger().timestamp() + 7 * 24 * 3600;
+    let second_deadline = env.ledger().timestamp() + 14 * 24 * 3600;
+
+    client.propose_extension(&buyer, &job_id, &first_deadline);
+    client.propose_extension(&buyer, &job_id, &second_deadline);
+
+    let proposal = client.get_extension_proposal(&job_id).unwrap();
+    assert_eq!(proposal.new_deadline, second_deadline);
+}
+
+/// propose_extension works on a job in Submitted state.
+#[test]
+fn propose_extension_works_in_submitted_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (buyer, seller, _token_addr, job_id) = setup_job(&env, &client, &admin);
+
+    client.submit(&seller, &job_id, &String::from_str(&env, "ipfs://work.json"));
+
+    let new_deadline = env.ledger().timestamp() + 10 * 24 * 3600;
+    client.propose_extension(&buyer, &job_id, &new_deadline);
+
+    let proposal = client.get_extension_proposal(&job_id).unwrap();
+    assert_eq!(proposal.new_deadline, new_deadline);
 }

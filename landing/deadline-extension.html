@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Deadline Extension — Bear on Stellar</title>
+    <style>
+      *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0d1117;
+        color: #e6edf3;
+        min-height: 100vh;
+        padding: 2rem 1rem;
+      }
+
+      .container { max-width: 860px; margin: 0 auto; }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+        margin-bottom: 2.5rem;
+        padding-bottom: 1.5rem;
+        border-bottom: 1px solid #21262d;
+      }
+
+      .badge {
+        display: inline-block;
+        padding: .25rem .6rem;
+        border-radius: 9999px;
+        font-size: .75rem;
+        font-weight: 600;
+        letter-spacing: .04em;
+        background: #1f6feb22;
+        color: #58a6ff;
+        border: 1px solid #1f6feb55;
+      }
+
+      h1 { font-size: 1.8rem; font-weight: 700; color: #f0f6fc; }
+      h2 { font-size: 1.1rem; font-weight: 600; color: #c9d1d9; margin-bottom: .75rem; }
+
+      .subtitle { color: #8b949e; margin-top: .4rem; font-size: .95rem; }
+
+      section { margin-bottom: 2.5rem; }
+
+      .card {
+        background: #161b22;
+        border: 1px solid #21262d;
+        border-radius: 10px;
+        padding: 1.5rem;
+        margin-bottom: 1rem;
+      }
+
+      .card p { color: #8b949e; font-size: .9rem; line-height: 1.6; }
+
+      /* Timeline */
+      .timeline { display: flex; flex-direction: column; gap: 0; }
+      .step {
+        display: flex;
+        gap: 1rem;
+        position: relative;
+      }
+      .step:not(:last-child)::before {
+        content: "";
+        position: absolute;
+        left: 1.1rem;
+        top: 2.6rem;
+        width: 2px;
+        height: calc(100% - .5rem);
+        background: #21262d;
+      }
+      .step-num {
+        flex-shrink: 0;
+        width: 2.2rem;
+        height: 2.2rem;
+        border-radius: 50%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: .85rem;
+        margin-top: .5rem;
+        z-index: 1;
+      }
+      .step-num.blue  { background: #1f6feb; color: #fff; }
+      .step-num.green { background: #2ea043; color: #fff; }
+      .step-num.amber { background: #9e6a03; color: #fff; }
+
+      .step-body { padding: .5rem 0 1.5rem; }
+      .step-body strong { display: block; font-size: .95rem; color: #f0f6fc; margin-bottom: .3rem; }
+      .step-body p { font-size: .88rem; color: #8b949e; line-height: 1.55; }
+
+      /* Demo simulator */
+      .sim-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+      @media (max-width: 600px) { .sim-grid { grid-template-columns: 1fr; } }
+
+      .party-card {
+        background: #0d1117;
+        border: 1px solid #21262d;
+        border-radius: 8px;
+        padding: 1.2rem;
+      }
+      .party-card h3 { font-size: .9rem; color: #8b949e; margin-bottom: .8rem; }
+
+      .btn {
+        display: inline-block;
+        padding: .5rem 1.1rem;
+        border-radius: 6px;
+        font-size: .88rem;
+        font-weight: 600;
+        cursor: pointer;
+        border: none;
+        transition: opacity .15s;
+        width: 100%;
+        margin-top: .5rem;
+        text-align: center;
+      }
+      .btn:disabled { opacity: .4; cursor: not-allowed; }
+      .btn-blue { background: #1f6feb; color: #fff; }
+      .btn-blue:not(:disabled):hover { opacity: .85; }
+      .btn-green { background: #2ea043; color: #fff; }
+      .btn-green:not(:disabled):hover { opacity: .85; }
+      .btn-red { background: #da3633; color: #fff; }
+      .btn-red:not(:disabled):hover { opacity: .85; }
+
+      .log {
+        background: #0d1117;
+        border: 1px solid #21262d;
+        border-radius: 8px;
+        padding: 1rem;
+        min-height: 180px;
+        font-family: "SFMono-Regular", Consolas, monospace;
+        font-size: .8rem;
+        color: #8b949e;
+        overflow-y: auto;
+        max-height: 220px;
+        margin-top: 1rem;
+      }
+      .log-line { padding: .2rem 0; border-bottom: 1px solid #21262d22; }
+      .log-line.ok { color: #3fb950; }
+      .log-line.info { color: #58a6ff; }
+      .log-line.warn { color: #d29922; }
+      .log-line.err { color: #f85149; }
+
+      .job-status {
+        display: flex;
+        align-items: center;
+        gap: .5rem;
+        padding: .6rem .9rem;
+        border-radius: 6px;
+        background: #21262d;
+        font-size: .88rem;
+        margin-top: 1rem;
+      }
+      .dot {
+        width: 8px; height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+      .dot.funded   { background: #1f6feb; }
+      .dot.proposed { background: #d29922; }
+      .dot.agreed   { background: #3fb950; }
+      .dot.expired  { background: #8b949e; }
+
+      /* Code block */
+      pre {
+        background: #161b22;
+        border: 1px solid #21262d;
+        border-radius: 8px;
+        padding: 1.2rem;
+        font-family: "SFMono-Regular", Consolas, monospace;
+        font-size: .8rem;
+        line-height: 1.6;
+        overflow-x: auto;
+        color: #c9d1d9;
+      }
+      .kw  { color: #ff7b72; }
+      .fn  { color: #d2a8ff; }
+      .str { color: #a5d6ff; }
+      .cmt { color: #8b949e; }
+      .ty  { color: #ffa657; }
+
+      /* Spec table */
+      table { width: 100%; border-collapse: collapse; }
+      th, td {
+        padding: .6rem .8rem;
+        font-size: .88rem;
+        text-align: left;
+        border-bottom: 1px solid #21262d;
+      }
+      th { color: #8b949e; font-weight: 600; }
+      td { color: #c9d1d9; }
+      td code { font-family: monospace; color: #a5d6ff; font-size: .8rem; }
+
+      footer {
+        margin-top: 3rem;
+        padding-top: 1.5rem;
+        border-top: 1px solid #21262d;
+        color: #8b949e;
+        font-size: .82rem;
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: .5rem;
+      }
+      a { color: #58a6ff; text-decoration: none; }
+      a:hover { text-decoration: underline; }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <header>
+        <div>
+          <div style="display:flex;align-items:center;gap:.7rem;margin-bottom:.4rem">
+            <h1>Deadline Extension</h1>
+            <span class="badge">Issue #928</span>
+          </div>
+          <p class="subtitle">Mutual-consent deadline extension for agentic commerce jobs on Stellar</p>
+        </div>
+      </header>
+
+      <!-- Problem / solution -->
+      <section>
+        <h2>What was added</h2>
+        <div class="card">
+          <p><strong style="color:#f0f6fc">Before:</strong> job deadlines were fixed at creation. If both parties needed more time, they had to cancel and recreate the entire job — losing gas and breaking workflow continuity.</p>
+          <p style="margin-top:.7rem"><strong style="color:#f0f6fc">Now:</strong> either party can propose a new deadline via <code>propose_extension</code>. When the other party calls <code>accept_extension</code>, the deadline updates on-chain. All expiry-based claims (<code>claim_refund</code>, <code>claim_expired</code>) then use the agreed value instead of the original fixed timeout.</p>
+        </div>
+      </section>
+
+      <!-- Flow -->
+      <section>
+        <h2>Two-signature flow</h2>
+        <div class="card">
+          <div class="timeline">
+            <div class="step">
+              <div class="step-num blue">1</div>
+              <div class="step-body">
+                <strong>Either party calls <code>propose_extension(caller, job_id, new_deadline)</code></strong>
+                <p>Stores a pending <code>ExtensionProposal</code> with the proposer's address and the new deadline. Emits <code>ExtensionProposed</code>. A second proposal overwrites the first.</p>
+              </div>
+            </div>
+            <div class="step">
+              <div class="step-num green">2</div>
+              <div class="step-body">
+                <strong>The other party calls <code>accept_extension(caller, job_id)</code></strong>
+                <p>Verifies the caller is the opposing party. Updates <code>job.deadline</code> to the agreed value, removes the proposal, and emits <code>ExtensionAccepted</code>. Both signatures are now on-chain.</p>
+              </div>
+            </div>
+            <div class="step">
+              <div class="step-num amber">3</div>
+              <div class="step-body">
+                <strong>Expiry checks use the new deadline</strong>
+                <p><code>claim_refund</code> (buyer timeout) and <code>claim_expired</code> (provider payout) now branch: if <code>job.deadline &gt; 0</code>, use that; otherwise fall back to the original 7-day window from funding or submission time.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive demo -->
+      <section>
+        <h2>Interactive demo</h2>
+        <p style="color:#8b949e;font-size:.88rem;margin-bottom:1rem">Simulate the two-party flow in your browser. No wallet needed.</p>
+
+        <div class="sim-grid">
+          <div class="party-card">
+            <h3>🧑‍💼 Client (Buyer)</h3>
+            <div>
+              <label style="font-size:.82rem;color:#8b949e">Proposed deadline (days from now)</label>
+              <input id="inp-days" type="number" min="1" max="365" value="14"
+                style="display:block;width:100%;margin-top:.3rem;padding:.4rem .6rem;background:#161b22;border:1px solid #21262d;border-radius:5px;color:#f0f6fc;font-size:.88rem;" />
+            </div>
+            <button class="btn btn-blue" id="btn-propose" onclick="propose()">Propose extension</button>
+            <button class="btn btn-green" id="btn-accept-buyer" onclick="accept('buyer')" disabled>Accept proposal</button>
+          </div>
+
+          <div class="party-card">
+            <h3>🤖 Provider (Seller)</h3>
+            <p style="font-size:.82rem;color:#8b949e;margin-bottom:.5rem">Provider can also propose or accept.</p>
+            <button class="btn btn-blue" id="btn-propose-seller" onclick="proposeSeller()">Propose (14 days)</button>
+            <button class="btn btn-green" id="btn-accept-seller" onclick="accept('seller')" disabled>Accept proposal</button>
+            <button class="btn btn-red" id="btn-reset" onclick="reset()" style="margin-top:1rem;background:#21262d;color:#8b949e">Reset demo</button>
+          </div>
+        </div>
+
+        <div id="status-bar" class="job-status">
+          <div class="dot funded" id="dot"></div>
+          <span id="status-text">Job funded — no pending proposal</span>
+        </div>
+
+        <div class="log" id="log">
+          <div class="log-line info">▶ Demo ready. Propose an extension from either party.</div>
+        </div>
+      </section>
+
+      <!-- Contract spec -->
+      <section>
+        <h2>Contract entry points</h2>
+        <div class="card">
+          <table>
+            <thead>
+              <tr><th>Function</th><th>Who can call</th><th>When</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>propose_extension(caller, job_id, new_deadline)</code></td>
+                <td>Client or Provider</td>
+                <td>Job is Funded or Submitted</td>
+              </tr>
+              <tr>
+                <td><code>accept_extension(caller, job_id)</code></td>
+                <td>The other party</td>
+                <td>After a proposal is live</td>
+              </tr>
+              <tr>
+                <td><code>get_extension_proposal(job_id)</code></td>
+                <td>Anyone (read-only)</td>
+                <td>Any time</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Error codes -->
+      <section>
+        <h2>Error codes</h2>
+        <div class="card">
+          <table>
+            <thead>
+              <tr><th>Code</th><th>Name</th><th>Meaning</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>#5</code></td><td>ExtensionTooLong</td><td>new_deadline &gt; now + 365 days</td></tr>
+              <tr><td><code>#10</code></td><td>NotParty</td><td>Caller is neither client nor provider</td></tr>
+              <tr><td><code>#11</code></td><td>NoPendingProposal</td><td>No proposal exists to accept</td></tr>
+              <tr><td><code>#12</code></td><td>AlreadyProposed</td><td>Acceptor is the same as proposer</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Code snippet -->
+      <section>
+        <h2>Rust implementation (excerpt)</h2>
+        <pre><span class="cmt">/// #928 — Either party proposes a new deadline.</span>
+<span class="kw">pub fn</span> <span class="fn">propose_extension</span>(env: Env, caller: Address, job_id: u64, new_deadline: u64) {
+    Self::<span class="fn">require_not_paused</span>(&amp;env);
+    caller.<span class="fn">require_auth</span>();
+    <span class="cmt">// only client or provider may propose</span>
+    <span class="kw">if</span> caller != job.client &amp;&amp; caller != job.provider {
+        <span class="fn">panic_with_error!</span>(&amp;env, Error::NotParty);
+    }
+    <span class="cmt">// cap: new_deadline ≤ now + 365 days</span>
+    <span class="kw">if</span> new_deadline &gt; now + MAX_EXTENSION_SECS {
+        <span class="fn">panic_with_error!</span>(&amp;env, Error::ExtensionTooLong);
+    }
+    env.storage().persistent()
+       .<span class="fn">set</span>(&amp;DataKey::ExtensionProposal(job_id), &amp;proposal);
+    <span class="ty">ExtensionProposed</span> { job_id, proposer: caller, new_deadline }
+       .<span class="fn">publish</span>(&amp;env);
+}
+
+<span class="cmt">/// The other party accepts — both signatures are now on-chain.</span>
+<span class="kw">pub fn</span> <span class="fn">accept_extension</span>(env: Env, caller: Address, job_id: u64) {
+    <span class="cmt">// caller must be the opposing party</span>
+    <span class="kw">if</span> caller == proposal.proposer {
+        <span class="fn">panic_with_error!</span>(&amp;env, Error::AlreadyProposed);
+    }
+    job.deadline = proposal.new_deadline;   <span class="cmt">// ← applied here</span>
+    env.storage().persistent()
+       .<span class="fn">remove</span>(&amp;DataKey::ExtensionProposal(job_id)); <span class="cmt">// consumed</span>
+    <span class="ty">ExtensionAccepted</span> { job_id, acceptor: caller, new_deadline }
+       .<span class="fn">publish</span>(&amp;env);
+}
+
+<span class="cmt">// claim_refund and claim_expired both respect job.deadline when set:</span>
+<span class="kw">let</span> expiry = <span class="kw">if</span> job.deadline &gt; 0 {
+    job.deadline
+} <span class="kw">else</span> {
+    job.funded_at + REFUND_TIMEOUT_SECS   <span class="cmt">// original 7-day fallback</span>
+};</pre>
+      </section>
+
+      <!-- Tests -->
+      <section>
+        <h2>Test coverage (16 new tests, 54 total)</h2>
+        <div class="card">
+          <table>
+            <thead><tr><th>Test</th><th>Verifies</th></tr></thead>
+            <tbody>
+              <tr><td><code>propose_extension_by_client_stores_proposal_and_emits_event</code></td><td>Proposal stored; ExtensionProposed emitted</td></tr>
+              <tr><td><code>propose_extension_by_provider_stores_proposal</code></td><td>Provider can also propose</td></tr>
+              <tr><td><code>accept_extension_updates_deadline_and_clears_proposal</code></td><td>Deadline updated; proposal consumed; ExtensionAccepted emitted</td></tr>
+              <tr><td><code>accept_extension_by_provider_works</code></td><td>Provider can accept client proposal</td></tr>
+              <tr><td><code>propose_extension_rejects_non_party</code></td><td>Third-party blocked (NotParty #10)</td></tr>
+              <tr><td><code>accept_extension_rejects_non_party</code></td><td>Third-party cannot accept (NotParty #10)</td></tr>
+              <tr><td><code>accept_extension_rejects_same_party_as_proposer</code></td><td>Self-acceptance blocked (AlreadyProposed #12)</td></tr>
+              <tr><td><code>accept_extension_panics_when_no_proposal_exists</code></td><td>Missing proposal (NoPendingProposal #11)</td></tr>
+              <tr><td><code>propose_extension_rejects_past_deadline</code></td><td>Past deadline rejected</td></tr>
+              <tr><td><code>propose_extension_rejects_deadline_beyond_cap</code></td><td>Beyond 365-day cap (ExtensionTooLong #5)</td></tr>
+              <tr><td><code>claim_refund_uses_agreed_deadline</code></td><td>Refund uses new deadline, not fixed 7-day</td></tr>
+              <tr><td><code>claim_expired_uses_agreed_deadline</code></td><td>Provider payout uses new deadline</td></tr>
+              <tr><td><code>propose_extension_rejects_completed_job</code></td><td>Completed jobs blocked</td></tr>
+              <tr><td><code>propose_extension_rejects_cancelled_job</code></td><td>Cancelled jobs blocked</td></tr>
+              <tr><td><code>propose_extension_overwrites_previous_proposal</code></td><td>Re-proposing replaces the old proposal</td></tr>
+              <tr><td><code>propose_extension_works_in_submitted_state</code></td><td>Works in Submitted state too</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer>
+        <span>Bear Protocol — agentic-commerce contract</span>
+        <span>Issue <a href="https://github.com/sonoflawal-1/Stellar-agent/issues/928">#928</a> · <a href="http://localhost:3001">Home</a></span>
+      </footer>
+    </div>
+
+    <script>
+      // ── Simulator state ──────────────────────────────────────────────
+      let state = "idle"; // idle | proposed-buyer | proposed-seller | agreed
+      let proposer = null;
+      let proposedDays = 14;
+      let agreedDeadline = null;
+
+      function log(msg, cls = "info") {
+        const el = document.getElementById("log");
+        const line = document.createElement("div");
+        line.className = "log-line " + cls;
+        line.textContent = new Date().toLocaleTimeString() + "  " + msg;
+        el.prepend(line);
+      }
+
+      function setStatus(dotCls, text) {
+        document.getElementById("dot").className = "dot " + dotCls;
+        document.getElementById("status-text").textContent = text;
+      }
+
+      function refreshButtons() {
+        document.getElementById("btn-accept-buyer").disabled =
+          !(state === "proposed-seller");
+        document.getElementById("btn-accept-seller").disabled =
+          !(state === "proposed-buyer");
+        document.getElementById("btn-propose").disabled =
+          state === "agreed";
+        document.getElementById("btn-propose-seller").disabled =
+          state === "agreed";
+      }
+
+      function propose() {
+        const days = parseInt(document.getElementById("inp-days").value, 10);
+        if (!days || days < 1 || days > 365) {
+          log("❌ Invalid days value (must be 1–365)", "err");
+          return;
+        }
+        proposedDays = days;
+        proposer = "buyer";
+        state = "proposed-buyer";
+        const deadline = new Date(Date.now() + days * 86400 * 1000);
+        log(`📤 Client called propose_extension(job_id=1, new_deadline=${deadline.toLocaleDateString()})`, "info");
+        log(`   ExtensionProposal stored: { proposer: "Client", new_deadline: ${deadline.toLocaleDateString()} }`, "ok");
+        setStatus("proposed", `Pending proposal from Client — ${days} days extension`);
+        refreshButtons();
+      }
+
+      function proposeSeller() {
+        proposedDays = 14;
+        proposer = "seller";
+        state = "proposed-seller";
+        const deadline = new Date(Date.now() + 14 * 86400 * 1000);
+        log(`📤 Provider called propose_extension(job_id=1, new_deadline=${deadline.toLocaleDateString()})`, "info");
+        log(`   ExtensionProposal stored: { proposer: "Provider", new_deadline: ${deadline.toLocaleDateString()} }`, "ok");
+        setStatus("proposed", "Pending proposal from Provider — 14 days extension");
+        refreshButtons();
+      }
+
+      function accept(who) {
+        if (state !== "proposed-buyer" && state !== "proposed-seller") return;
+        const deadline = new Date(Date.now() + proposedDays * 86400 * 1000);
+        agreedDeadline = deadline;
+        log(`✅ ${who === "buyer" ? "Client" : "Provider"} called accept_extension(job_id=1)`, "ok");
+        log(`   Both signatures on-chain.`, "ok");
+        log(`   job.deadline updated to ${deadline.toLocaleDateString()} ✔`, "ok");
+        log(`   ExtensionProposal removed (consumed).`, "ok");
+        log(`   ExtensionAccepted event emitted.`, "ok");
+        log(`   claim_refund / claim_expired will now use new deadline.`, "info");
+        state = "agreed";
+        setStatus("agreed", `Agreed deadline: ${deadline.toLocaleDateString()} (both signatures ✔)`);
+        refreshButtons();
+      }
+
+      function reset() {
+        state = "idle";
+        proposer = null;
+        proposedDays = 14;
+        agreedDeadline = null;
+        document.getElementById("log").innerHTML =
+          '<div class="log-line info">▶ Demo reset. Propose an extension from either party.</div>';
+        setStatus("funded", "Job funded — no pending proposal");
+        refreshButtons();
+      }
+    </script>
+  </body>
+</html>
