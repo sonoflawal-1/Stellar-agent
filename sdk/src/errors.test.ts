@@ -1,7 +1,14 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { CONTRACT_ERRORS, BearContractError } from "./errors";
+import {
+  CONTRACT_ERRORS,
+  BearContractError,
+  TransientRpcError,
+  PermanentRpcError,
+  classifyRpcError,
+  computeRetryDelay,
+} from "./errors";
 
 /**
  * Parse the `Error` enum from a Rust contract source file.
@@ -146,5 +153,98 @@ describe("BearContractError", () => {
     const wrapped = BearContractError.from(original);
 
     expect(wrapped).toBe(original);
+  });
+});
+
+describe("classifyRpcError", () => {
+  it.each([
+    ["rate limited status", { status: 429 }],
+    ["internal server error status", { status: 500 }],
+    ["bad gateway status", { status: 502 }],
+    ["service unavailable status", { status: 503 }],
+    ["gateway timeout status", { status: 504 }],
+    ["ECONNRESET code", { code: "ECONNRESET" }],
+    ["ETIMEDOUT code", { code: "ETIMEDOUT" }],
+    ["timeout message", { message: "request timeout after 30000ms" }],
+  ])("classifies %s as transient", (_label, shape) => {
+    const classified = classifyRpcError(shape);
+
+    expect(classified).toBeInstanceOf(TransientRpcError);
+    expect(classified.retryable).toBe(true);
+  });
+
+  it.each([
+    ["bad request status", { status: 400 }],
+    ["unauthorized status", { status: 401 }],
+    ["forbidden status", { status: 403 }],
+    ["not found status", { status: 404 }],
+    ["unprocessable entity status", { status: 422 }],
+  ])("classifies %s as permanent", (_label, shape) => {
+    const classified = classifyRpcError(shape);
+
+    expect(classified).toBeInstanceOf(PermanentRpcError);
+    expect(classified.retryable).toBe(false);
+  });
+
+  it("classifies contract errors as permanent", () => {
+    const classified = classifyRpcError(new BearContractError("Error(Contract, #2)"));
+
+    expect(classified).toBeInstanceOf(PermanentRpcError);
+    expect(classified.retryable).toBe(false);
+  });
+
+  it("is idempotent on already-classified errors", () => {
+    const transient = new TransientRpcError("boom");
+    const permanent = new PermanentRpcError("nope");
+
+    expect(classifyRpcError(transient)).toBe(transient);
+    expect(classifyRpcError(permanent)).toBe(permanent);
+  });
+
+  it("honours a custom retryable predicate over the defaults", () => {
+    const classified = classifyRpcError(
+      { status: 503, message: "service unavailable" },
+      { retryable: () => false },
+    );
+
+    expect(classified).toBeInstanceOf(PermanentRpcError);
+    expect(classified.retryable).toBe(false);
+
+    const forced = classifyRpcError(
+      { status: 400, message: "bad request" },
+      { retryable: () => true },
+    );
+
+    expect(forced).toBeInstanceOf(TransientRpcError);
+    expect(forced.retryable).toBe(true);
+  });
+});
+
+describe("computeRetryDelay", () => {
+  it("never exceeds maxDelayMs", () => {
+    const delay = computeRetryDelay(20, {
+      baseDelayMs: 1000,
+      maxDelayMs: 5000,
+    });
+
+    expect(delay).toBeLessThanOrEqual(5000);
+  });
+
+  it("never returns a negative value", () => {
+    const delay = computeRetryDelay(0, {
+      baseDelayMs: 0,
+      maxDelayMs: 0,
+    });
+
+    expect(delay).toBeGreaterThanOrEqual(0);
+  });
+
+  it("clamps negative base delays to zero", () => {
+    const delay = computeRetryDelay(3, {
+      baseDelayMs: -100,
+      maxDelayMs: 1000,
+    });
+
+    expect(delay).toBeGreaterThanOrEqual(0);
   });
 });

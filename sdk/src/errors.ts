@@ -577,3 +577,290 @@ export function resolveContractErrorExplanation(
     `Contract error code #${code}`
   );
 }
+
+/**
+ * Determine whether an error should be retried under the given policy (#1113).
+ *
+ * Uses `policy.retryable` when supplied, otherwise falls back to the local
+ * classification from {@link classifyRpcError}. Classification performs no
+ * authorization; callers must enforce their own authorization rules.
+ */
+export function isRetryableError(err: unknown, policy: RetryPolicy = DEFAULT_RETRY_POLICY): boolean {
+  if (policy.retryable) return policy.retryable(err);
+  return classifyRpcError(err).retryable;
+}
+
+/**
+ * Execute an operation under a retry policy (#1113).
+ *
+ * Retries only when {@link isRetryableError} returns `true` and attempts
+ * remain. When attempts are exhausted, the last error is thrown (wrapped as an
+ * {@link RpcError} if it was not already one).
+ *
+ * Retries must never re-sign or re-submit a transaction whose outcome is
+ * uncertain; only pass operations that are idempotent or that failed before
+ * submission.
+ */
+export async function withRetry<T>(
+  operation: () => Promise<T>,
+  policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+  sleep: (ms: number) => Promise<void> = (ms) =>
+    new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<T> {
+  const maxAttempts = Math.max(1, Math.floor(policy.maxAttempts));
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      const isLast = attempt === maxAttempts - 1;
+      if (isLast || !isRetryableError(err, policy)) {
+        throw err instanceof RpcError ? err : classifyRpcError(err);
+      }
+      await sleep(computeRetryDelay(attempt, policy));
+    }
+  }
+
+  throw lastError instanceof RpcError ? lastError : classifyRpcError(lastError);
+}
+
+/**
+ * Base class for typed Soroban RPC errors (#1113).
+ *
+ * Carries the RPC error `code`, optional HTTP `status`, whether the error is
+ * safe to retry (`retryable`), and the original `cause`.
+ *
+ * Classification is purely local: no network call and no authorization check
+ * is performed. Callers remain responsible for their own authorization rules.
+ */
+export class RpcError extends Error {
+  /** RPC error code (e.g. `-32603`, `429`, `TIMEOUT`). */
+  readonly code: string | number;
+  /** HTTP status code returned by the RPC endpoint, if available. */
+  readonly status?: number;
+  /** Whether the operation may be retried under the retry policy. */
+  readonly retryable: boolean;
+  /** The original error that triggered this classification, if any. */
+  readonly cause?: unknown;
+
+  constructor(
+    message: string,
+    options: {
+      code?: string | number;
+      status?: number;
+      retryable?: boolean;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message);
+    this.name = "RpcError";
+    this.code = options.code ?? "RPC_ERROR";
+    this.status = options.status;
+    this.retryable = options.retryable ?? false;
+    this.cause = options.cause;
+    Object.setPrototypeOf(this, RpcError.prototype);
+  }
+}
+
+/**
+ * Thrown/returned for transient RPC failures that may succeed on retry
+ * (e.g. HTTP 429, 5xx, network errors, timeouts) (#1113).
+ *
+ * Retries must never re-sign or re-submit a transaction whose outcome is
+ * uncertain (e.g. a submission that may have been accepted); only retry
+ * operations that are provably idempotent or that failed before submission.
+ */
+export class TransientRpcError extends RpcError {
+  constructor(
+    message: string,
+    options: { code?: string | number; status?: number; cause?: unknown } = {},
+  ) {
+    super(message, { ...options, retryable: true });
+    this.name = "TransientRpcError";
+    Object.setPrototypeOf(this, TransientRpcError.prototype);
+  }
+}
+
+/**
+ * Thrown/returned for permanent RPC failures that will not succeed on retry
+ * (e.g. HTTP 400, 401, 403, 404, invalid parameters, contract errors) (#1113).
+ *
+ * Retrying these is never useful and may mask authorization or validation
+ * failures.
+ */
+export class PermanentRpcError extends RpcError {
+  constructor(
+    message: string,
+    options: { code?: string | number; status?: number; cause?: unknown } = {},
+  ) {
+    super(message, { ...options, retryable: false });
+    this.name = "PermanentRpcError";
+    Object.setPrototypeOf(this, PermanentRpcError.prototype);
+  }
+}
+
+/** Known Soroban RPC JSON-RPC error codes and their retry classification. */
+const SOROBAN_RPC_ERROR_CODES: Record<number, { retryable: boolean; message: string }> = {
+  [-32000]: { retryable: true, message: "Soroban RPC server error" },
+  [-32603]: { retryable: true, message: "Soroban RPC internal error" },
+  [-32001]: { retryable: true, message: "Soroban RPC rate limited" },
+  [-32600]: { retryable: false, message: "Invalid JSON-RPC request" },
+  [-32601]: { retryable: false, message: "JSON-RPC method not found" },
+  [-32602]: { retryable: false, message: "Invalid JSON-RPC params" },
+};
+
+/** Message patterns that indicate a transient network/timeout failure. */
+const TRANSIENT_MESSAGE_PATTERNS: RegExp[] = [
+  /timed?\s*out/i,
+  /timeout/i,
+  /econnreset/i,
+  /econnrefused/i,
+  /etimedout/i,
+  /enotfound/i,
+  /network\s+error/i,
+  /socket\s+hang\s+up/i,
+  /temporarily\s+unavailable/i,
+  /service\s+unavailable/i,
+  /too\s+many\s+requests/i,
+  /rate\s+limit/i,
+];
+
+/** Message patterns that indicate a permanent failure. */
+const PERMANENT_MESSAGE_PATTERNS: RegExp[] = [
+  /unauthorized/i,
+  /forbidden/i,
+  /not\s+found/i,
+  /bad\s+request/i,
+  /invalid\s+(param|argument|request)/i,
+  /authentication\s+failed/i,
+];
+
+function extractStatus(err: unknown): number | undefined {
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (typeof record.status === "number") return record.status;
+    if (typeof record.statusCode === "number") return record.statusCode;
+    const response = record.response;
+    if (response && typeof response === "object") {
+      const status = (response as Record<string, unknown>).status;
+      if (typeof status === "number") return status;
+    }
+  }
+  return undefined;
+}
+
+function extractCode(err: unknown): string | number | undefined {
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (typeof record.code === "number" || typeof record.code === "string") {
+      return record.code;
+    }
+  }
+  return undefined;
+}
+
+function extractMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return "";
+}
+
+/**
+ * Classify an arbitrary RPC error as {@link TransientRpcError} or
+ * {@link PermanentRpcError} (#1113).
+ *
+ * Mapping rules:
+ * - HTTP 429 and 5xx statuses → transient.
+ * - HTTP 4xx (other than 429) → permanent.
+ * - Known Soroban JSON-RPC error codes → per {@link SOROBAN_RPC_ERROR_CODES}.
+ * - Network/timeout message patterns → transient.
+ * - Authorization/validation message patterns → permanent.
+ * - Unknown errors → permanent (fail closed; never retry blindly).
+ *
+ * Classification is purely local: no network call and no authorization check
+ * is performed. Retries must never re-sign or re-submit a transaction whose
+ * outcome is uncertain.
+ *
+ * @param err - The raw error thrown by the SDK or Soroban RPC.
+ * @returns A typed {@link RpcError} subclass.
+ */
+export function classifyRpcError(err: unknown): RpcError {
+  if (err instanceof RpcError) return err;
+
+  const status = extractStatus(err);
+  const code = extractCode(err);
+  const message = extractMessage(err) || "Unknown RPC error";
+
+  if (status !== undefined) {
+    if (status === 429 || (status >= 500 && status <= 599)) {
+      return new TransientRpcError(message, { code: code ?? status, status, cause: err });
+    }
+    if (status >= 400 && status <= 499) {
+      return new PermanentRpcError(message, { code: code ?? status, status, cause: err });
+    }
+  }
+
+  if (typeof code === "number" && code in SOROBAN_RPC_ERROR_CODES) {
+    const entry = SOROBAN_RPC_ERROR_CODES[code];
+    return entry.retryable
+      ? new TransientRpcError(message, { code, status, cause: err })
+      : new PermanentRpcError(message, { code, status, cause: err });
+  }
+
+  if (TRANSIENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))) {
+    return new TransientRpcError(message, { code, status, cause: err });
+  }
+
+  if (PERMANENT_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))) {
+    return new PermanentRpcError(message, { code, status, cause: err });
+  }
+
+  return new PermanentRpcError(message, { code, status, cause: err });
+}
+
+/**
+ * Configurable retry policy for RPC operations (#1113).
+ *
+ * Retries must never re-sign or re-submit a transaction whose outcome is
+ * uncertain; the policy only governs how many times and how long to wait
+ * between attempts of a retry-safe operation.
+ */
+export interface RetryPolicy {
+  /** Maximum number of attempts (including the initial one). Must be >= 1. */
+  maxAttempts: number;
+  /** Base delay in milliseconds for the first retry. */
+  baseDelayMs: number;
+  /** Maximum delay in milliseconds between retries. */
+  maxDelayMs: number;
+  /** Optional predicate overriding the default `retryable` classification. */
+  retryable?: (err: unknown) => boolean;
+}
+
+/** Default retry policy: 3 attempts, 200ms base delay, 5s cap. */
+export const DEFAULT_RETRY_POLICY: RetryPolicy = {
+  maxAttempts: 3,
+  baseDelayMs: 200,
+  maxDelayMs: 5000,
+};
+
+/**
+ * Compute the jittered exponential backoff delay for a retry attempt (#1113).
+ *
+ * @param attempt - Zero-based retry attempt index (0 for the first retry).
+ * @param policy - The retry policy providing base/max delays.
+ * @returns Delay in milliseconds, bounded by `policy.maxDelayMs`.
+ */
+export function computeRetryDelay(attempt: number, policy: RetryPolicy): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const base = Math.max(0, policy.baseDelayMs);
+  const max = Math.max(base, policy.maxDelayMs);
+  const exponential = base * Math.pow(2, safeAttempt);
+  const capped = Math.min(exponential, max);
+  // Full jitter: random value in [0, capped].
+  return Math.floor(Math.random() * capped);
+}

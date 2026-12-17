@@ -25,6 +25,21 @@ export {
   type ApiErrorBody,
   type ApiErrorCode,
 } from "./errors.js";
+// #1113 — typed transient/permanent RPC errors + configurable retry policy
+export {
+  RpcError,
+  TransientRpcError,
+  PermanentRpcError,
+  classifyRpcError,
+  isTransientRpcError,
+  isPermanentRpcError,
+  DEFAULT_RETRY_POLICY,
+  withRpcRetry,
+  type RpcErrorKind,
+  type RpcErrorClassification,
+  type RetryPolicy,
+  type RetryContext,
+} from "./errors.js";
 // #948 — decoded contract error names + typed contract errors
 export {
   CONTRACT_ERRORS,
@@ -62,6 +77,22 @@ export {
   verifyChannelVoucher,
 } from "./paymentChannels.js";
 export * from "./signer.js";
+// #1115 — SEP-10 challenge validation utilities
+export {
+  validateSep10Challenge,
+  Sep10ChallengeValidationError,
+  type Sep10ChallengeValidationOptions,
+  type Sep10ChallengeValidationResult,
+  type Sep10ChallengeValidationFailure,
+} from "./signer.js";
+// #1112/#1114 — idempotent transaction submission + detailed invocation metadata
+export {
+  submitTransactionIdempotent,
+  type IdempotentSubmissionOptions,
+  type IdempotentSubmissionResult,
+  type InvocationMetadata,
+  type InvocationMetadataOptions,
+} from "./commerce.js";
 export { marcPaywall, FACILITATOR_URLS, type MarcPaywallOptions } from "./marcPaywall.js";
 export { marcPaywallFastify, type MarcPaywallFastifyOptions } from "./marcPaywallFastify.js";
 export { marcPaywallHono, type MarcPaywallHonoOptions } from "./marcPaywallHono.js";

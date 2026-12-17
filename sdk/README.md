@@ -256,6 +256,230 @@ const commerce = new CommerceClient({
 ```
 
 `rpcUrl` (singular) still works and is treated as a single-entry `rpcUrls`.
+
+### Idempotent transaction submission
+
+Network timeouts leave the outcome of a submission unknown: the transaction may
+have been accepted even though the client never saw a response. Retrying
+blindly can duplicate a logical operation (a second `register`, a second
+`createJob`, a second payout). Every write method accepts an optional
+`idempotencyKey` so a retry reconciles with the original submission instead of
+creating a new one.
+
+```typescript
+const key = crypto.randomUUID();
+
+try {
+  await commerce.createJob(
+    client,
+    provider,
+    evaluator,
+    TESTNET.usdcToken,
+    10_000_000n,
+    "Analyse Q3 sales data",
+    { idempotencyKey: key },
+  );
+} catch (err) {
+  // Uncertain timeout — safe to retry with the SAME key.
+  await commerce.createJob(
+    client,
+    provider,
+    evaluator,
+    TESTNET.usdcToken,
+    10_000_000n,
+    "Analyse Q3 sales data",
+    { idempotencyKey: key },
+  );
+}
+```
+
+Expected behaviour:
+
+- The key is derived into a deterministic transaction source account
+  sequence-independent identifier; the SDK persists the signed XDR and its
+  hash locally (in-memory by default, or a caller-supplied `idempotencyStore`)
+  before broadcasting.
+- On a retry with the same key, the SDK first looks up the recorded
+  transaction hash on-chain. If it was included in a ledger, the original
+  result is returned and **no new transaction is submitted**. If it is still
+  pending or was never included, the recorded XDR is re-broadcast (never
+  re-signed with a new sequence number).
+- Reusing a key with a **different** payload (different method, arguments or
+  signer) throws `IdempotencyConflictError` rather than silently returning the
+  previous result.
+- Keys are scoped per contract + signer address; two different signers may use
+  the same key string without colliding.
+
+Authorization rules:
+
+- The idempotency record is bound to the signer's public key. A record created
+  by one signer is never replayed for another; a mismatch throws
+  `IdempotencyConflictError`.
+- Reconciliation only ever re-broadcasts a transaction that was already signed
+  by the caller's own signer. The SDK never signs a new transaction on the
+  caller's behalf during reconciliation, and never accepts a stored XDR from an
+  untrusted source.
+- Contract-level authorization is unchanged: the reconciled transaction still
+  carries the original signatures and is subject to the same on-chain auth
+  checks as a first submission.
+
+### RPC error classification and retry policy
+
+RPC failures are classified into typed errors so callers (and the built-in
+retry loop) can distinguish failures worth retrying from failures that will
+never succeed.
+
+| Class                    | Examples                                                        | Retried by default |
+| ------------------------ | --------------------------------------------------------------- | ------------------ |
+| `TransientRpcError`      | HTTP 429, HTTP 5xx, socket reset, request timeout, `txBadSeq`    | Yes                |
+| `PermanentRpcError`      | HTTP 400/401/403/404, malformed response, invalid request        | No                 |
+| `BearContractError`      | Decoded contract error (e.g. `JobNotFound`)                      | No                 |
+
+Both classes extend `RpcError` and expose `code`, `status`, `retryable`, and
+the underlying `cause`.
+
+```typescript
+import { TransientRpcError, PermanentRpcError } from "marc-stellar-sdk";
+
+try {
+  await identity.getAgent(agentId);
+} catch (err) {
+  if (err instanceof TransientRpcError) {
+    // safe to retry later
+  } else if (err instanceof PermanentRpcError) {
+    // do not retry — fix the request
+  }
+}
+```
+
+The retry behaviour is configurable through `retryPolicy` on any client:
+
+```typescript
+const commerce = new CommerceClient({
+  ...TESTNET,
+  rpcUrls: ["https://soroban-testnet.stellar.org", "https://rpc-testnet.example.com"],
+  retryPolicy: {
+    maxRetries: 5,          // total retries across all endpoints (default: 3)
+    baseDelayMs: 250,       // initial backoff (default: 250)
+    maxDelayMs: 10_000,     // backoff ceiling (default: 10_000)
+    jitter: true,           // full jitter on each delay (default: true)
+    retryableCodes: ["txBadSeq"], // extra codes to treat as transient
+  },
+});
+```
+
+Expected behaviour:
+
+- Only `TransientRpcError` (and codes listed in `retryableCodes`) are retried;
+  `PermanentRpcError` and `BearContractError` are thrown immediately.
+- Backoff is exponential with jitter, capped at `maxDelayMs`, and endpoints
+  rotate on each attempt.
+- `maxRetries: 0` disables retries entirely; the first error is thrown as-is.
+- Retries are bounded: the total number of attempts never exceeds
+  `maxRetries + 1` regardless of how many `rpcUrls` are configured.
+
+Authorization rules:
+
+- Retries never re-sign a transaction with a new sequence number; a retried
+  submission re-broadcasts the same signed XDR (see idempotent submission).
+- A `PermanentRpcError` caused by an authorization failure (e.g. HTTP 403) is
+  never retried and is surfaced to the caller unchanged.
+
+### Invocation metadata
+
+Write methods return their existing result types by default. Pass
+`returnMetadata: true` to opt in to detailed invocation metadata without
+changing the default shape.
+
+```typescript
+const { result, metadata } = await commerce.createJob(
+  client,
+  provider,
+  evaluator,
+  TESTNET.usdcToken,
+  10_000_000n,
+  "Analyse Q3 sales data",
+  { returnMetadata: true },
+);
+
+metadata.transactionHash; // hex hash of the submitted transaction
+metadata.ledger;          // ledger sequence the transaction was included in
+metadata.envelopeXdr;     // base64 transaction envelope XDR
+metadata.resultXdr;       // base64 return value XDR
+metadata.feeCharged;      // fee charged in stroops
+```
+
+Expected behaviour:
+
+- Without `returnMetadata`, the return value is exactly the same as before
+  (e.g. `createJob` still resolves to `jobId: bigint`). This is a non-breaking
+  change.
+- With `returnMetadata: true`, the method resolves to `{ result, metadata }`
+  where `result` is the original return value and `metadata` is an
+  `InvocationMetadata` object.
+- `metadata` is populated from the submitted transaction and its on-chain
+  result; for simulated calls (`client.simulate.*`) only `feeCharged` and
+  `resultXdr` are available and the remaining fields are `undefined`.
+- Metadata is returned only for transactions the caller's signer submitted or
+  simulated; the SDK never fetches or exposes metadata for arbitrary
+  third-party transactions.
+
+Authorization rules:
+
+- Requesting metadata does not grant any additional on-chain permissions; the
+  underlying contract authorization checks are identical.
+- `envelopeXdr` contains only public transaction data (signatures are already
+  public once broadcast); the SDK never includes secret keys or signing
+  material in metadata.
+
+### SEP-10 challenge validation
+
+`validateSep10Challenge` verifies a SEP-10 challenge transaction before it is
+signed, so a malicious service cannot trick a wallet into signing a challenge
+for the wrong domain, network or account.
+
+```typescript
+import { validateSep10Challenge } from "marc-stellar-sdk";
+
+const { valid, errors, challenge } = validateSep10Challenge(challengeXdr, {
+  homeDomain: "agent.example",
+  networkPassphrase: TESTNET.networkPassphrase,
+  accountId: keypair.publicKey(),
+  webAuthDomain: "agent.example",
+  gracePeriodSeconds: 60, // clock-skew tolerance (default: 0)
+});
+
+if (!valid) {
+  throw new Error(`Invalid SEP-10 challenge: ${errors.join(", ")}`);
+}
+```
+
+Checks performed:
+
+- **Domain** — the challenge's manage-data operation must set
+  `home_domain` to the expected `homeDomain`, and the `web_auth_domain` (when
+  present) must match `webAuthDomain`.
+- **Network** — the transaction must be signed for the expected
+  `networkPassphrase`; a challenge built for another network is rejected.
+- **Time bounds** — the transaction must have `minTime`/`maxTime` set, must not
+  be expired, and must not be valid for longer than `maxChallengeAgeSeconds`
+  (default: 300). `gracePeriodSeconds` allows for clock skew.
+- **Signing context** — the transaction must contain exactly one manage-data
+  operation, its source account must be the server's signing key, and the
+  challenge must be signed by that server key. The client account must be the
+  transaction source or the operation source, and the challenge must not
+  already be signed by the client account (preventing replay of a signed
+  challenge).
+
+Authorization rules:
+
+- Validation is purely local and read-only; it never submits a transaction or
+  contacts the network.
+- A challenge that fails any check returns `valid: false` with a descriptive
+  `errors` array. Callers **must** refuse to sign when `valid` is `false`.
+- The expected `accountId` is always required: the SDK will not validate a
+  challenge against an implicit or wildcard account, so a challenge can never
+  be accepted for an account the caller did not explicitly name.
 =======
 
 ### `marcPaywall(opts)` — Express middleware
