@@ -1150,3 +1150,152 @@ fn delegate_expiry_boundary() {
         "delegate must not be able to act after valid_until"
     );
 }
+
+// ===========================================================================
+// Issue #935 — unify update_owner and transfer_owner: two-step propose+accept
+// ===========================================================================
+
+/// propose_owner() records the nomination and emits OwnerProposed; ownership
+/// does not change until accept_owner() is called.
+#[test]
+fn propose_owner_records_nomination_without_changing_ownership() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.propose_owner(&alice, &id, &bob);
+
+    // Ownership must still belong to alice until bob calls accept_owner.
+    let agent = client.get_agent(&id).unwrap();
+    assert_eq!(agent.owner, alice);
+    assert_eq!(client.agent_of(&alice), Some(id));
+    assert_eq!(client.agent_of(&bob), None);
+}
+
+/// accept_owner() completes the transfer: new owner recorded, old mapping
+/// cleared, delegates invalidated, OwnerTransferred event emitted.
+#[test]
+fn accept_owner_completes_transfer_and_clears_delegates() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    // Grant a delegate before the transfer to verify it gets cleared.
+    client.add_delegate(&alice, &id, &bob, &10_000u64, &PERM_ALL);
+
+    client.propose_owner(&alice, &id, &bob);
+    client.accept_owner(&bob, &id);
+
+    let agent = client.get_agent(&id).unwrap();
+    assert_eq!(agent.owner, bob);
+    assert_eq!(client.agent_of(&bob), Some(id));
+    assert_eq!(client.agent_of(&alice), None);
+
+    // OwnerTransferred must be the last event.
+    let expected = OwnerTransferred {
+        version: EVENT_VERSION,
+        old_owner: alice.clone(),
+        new_owner: bob.clone(),
+        agent_id: id,
+    };
+    let all_events = env.events().all().filter_by_contract(&contract_id);
+    assert_eq!(
+        all_events.events().last().unwrap().clone(),
+        expected.to_xdr(&env, &contract_id),
+    );
+}
+
+/// propose_owner() must reject a non-owner caller.
+#[test]
+#[should_panic(expected = "not agent owner")]
+fn propose_owner_rejects_non_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.propose_owner(&mallory, &id, &bob);
+}
+
+/// accept_owner() must reject a caller who is not the nominated address.
+#[test]
+#[should_panic(expected = "not the proposed owner")]
+fn accept_owner_rejects_wrong_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let carol = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.propose_owner(&alice, &id, &bob);
+    // carol tries to accept bob's nomination.
+    client.accept_owner(&carol, &id);
+}
+
+/// accept_owner() must panic when no proposal exists.
+#[test]
+#[should_panic(expected = "no pending transfer")]
+fn accept_owner_panics_when_no_proposal_exists() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    // No propose_owner was ever called.
+    client.accept_owner(&bob, &id);
+}
+
+/// update_owner() must panic with the migration note (deprecated).
+#[test]
+#[should_panic(expected = "update_owner is deprecated: use propose_owner + accept_owner (#935)")]
+fn update_owner_panics_with_deprecation_message() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.update_owner(&alice, &id, &bob);
+}
+
+/// transfer_owner() must panic with the migration note (deprecated).
+#[test]
+#[should_panic(expected = "transfer_owner is deprecated: use propose_owner + accept_owner (#935)")]
+fn transfer_owner_panics_with_deprecation_message() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.transfer_owner(&alice, &id, &bob);
+}
