@@ -784,228 +784,164 @@ test("simulate.submit and simulate.complete validate arguments before simulating
 });
 
 // ---------------------------------------------------------------------------
-// #1108 — standardized typed pagination cursors
+// #1114 — opt-in invocation metadata (txHash / ledger / xdr)
 // ---------------------------------------------------------------------------
 
-test("listJobsPage returns a typed page with an empty cursor on the last page", async () => {
+test("write methods return the bare result by default (no metadata wrapper)", async () => {
   const client = new CommerceClient({
     ...TESTNET,
     rpcUrl: "https://example.invalid",
   });
 
-  (client as any).jobCount = async () => 3n;
-  (client as any).getJob = async (id: bigint) => ({
-    id,
-    client: "GABC",
-    provider: "GDEF",
-    evaluator: "GHIJ",
-    token: "CTOKEN",
-    budget: 1_000n,
-    status: "Funded",
-    description: "test",
-    deliverable: "",
-    funded_at: 0n,
-    created_at: 0n,
-    updated_at: 0n,
-  });
+  (client as any).invoke = async () => 42n;
 
-  const page = await client.listJobsPage({ cursor: "1", limit: 2 });
-  assert.equal(page.items.length, 2);
-  assert.deepEqual(
-    page.items.map((j) => j.id),
-    [1n, 2n],
-  );
-  assert.equal(page.nextCursor, "3");
-
-  const lastPage = await client.listJobsPage({ cursor: page.nextCursor, limit: 2 });
-  assert.equal(lastPage.items.length, 1);
-  assert.equal(lastPage.items[0].id, 3n);
-  assert.equal(lastPage.nextCursor, null);
-
-  client.disconnect();
-});
-
-test("listJobsPage returns an empty page when there are no jobs", async () => {
-  const client = new CommerceClient({
-    ...TESTNET,
-    rpcUrl: "https://example.invalid",
-  });
-
-  (client as any).jobCount = async () => 0n;
-
-  const page = await client.listJobsPage();
-  assert.deepEqual(page.items, []);
-  assert.equal(page.nextCursor, null);
-
-  client.disconnect();
-});
-
-test("listJobsPage rejects an invalid cursor before touching the network", async () => {
-  const client = new CommerceClient({
-    ...TESTNET,
-    rpcUrl: "https://example.invalid",
-  });
-
-  let touched = false;
-  (client as any).jobCount = async () => {
-    touched = true;
-    return 1n;
-  };
-
-  await assert.rejects(client.listJobsPage({ cursor: "not-a-cursor" }), /invalid cursor/i);
-  await assert.rejects(client.listJobsPage({ cursor: "0" }), /invalid cursor/i);
-  await assert.rejects(client.listJobsPage({ cursor: "-5" }), /invalid cursor/i);
-  assert.equal(touched, false);
-
-  client.disconnect();
-});
-
-test("listJobsPage rejects a non-positive or oversized limit", async () => {
-  const client = new CommerceClient({
-    ...TESTNET,
-    rpcUrl: "https://example.invalid",
-  });
-
-  await assert.rejects(client.listJobsPage({ limit: 0 }), /limit/i);
-  await assert.rejects(client.listJobsPage({ limit: -1 }), /limit/i);
-  await assert.rejects(client.listJobsPage({ limit: 1_000 }), /limit/i);
-
-  client.disconnect();
-});
-
-test("listJobsPage surfaces authorization failures from the contract", async () => {
-  const client = new CommerceClient({
-    ...TESTNET,
-    rpcUrl: "https://example.invalid",
-  });
-
-  (client as any).jobCount = async () => 1n;
-  (client as any).getJob = async () => {
-    throw new ContractError(KnownContractErrorCode.Unauthorized, TESTNET.contractId);
-  };
-
-  await assert.rejects(client.listJobsPage(), (err: unknown) => {
-    assert.ok(err instanceof ContractError);
-    assert.equal(err.code, KnownContractErrorCode.Unauthorized);
-    return true;
-  });
-
-  client.disconnect();
-});
-
-// ---------------------------------------------------------------------------
-// #1109 — transaction resource-budget estimator
-// ---------------------------------------------------------------------------
-
-test("estimateResourceBudget applies the default safety margin to simulation results", async () => {
-  const client = new CommerceClient({
-    ...TESTNET,
-    rpcUrl: "https://example.invalid",
-  });
-
-  (client as any).simulateDryRun = async () => ({
-    minResourceFee: "1000",
-    transactionData: {} as any,
-    result: { retval: nativeToScVal(1n, { type: "u64" }) },
-    events: [],
-  });
-
-  const estimate = await client.estimateResourceBudget(
+  const result = await client.createJob(
     Keypair.random(),
     Keypair.random().publicKey(),
     Keypair.random().publicKey(),
     TESTNET.usdcToken,
     1_000n,
-    "estimate",
+    "test job",
   );
 
-  assert.equal(estimate.minResourceFee, "1000");
-  assert.equal(estimate.safetyMarginBps, 2_000);
-  assert.equal(estimate.estimatedFee, "1200");
+  // Default return type is unchanged: the bare decoded value.
+  assert.equal(result, 42n);
+  assert.equal(typeof result, "bigint");
 
   client.disconnect();
 });
 
-test("estimateResourceBudget honours a custom safety margin", async () => {
+test("write methods return result plus txHash/ledger/xdr when returnMetadata is true", async () => {
   const client = new CommerceClient({
     ...TESTNET,
     rpcUrl: "https://example.invalid",
   });
 
-  (client as any).simulateDryRun = async () => ({
-    minResourceFee: "2500",
-    transactionData: {} as any,
-    result: { retval: nativeToScVal(1n, { type: "u64" }) },
-    events: [],
-  });
+  const txHash = "ab".repeat(32);
+  const ledger = 123456;
+  const xdrString = "AAAAAgAAAAB...";
 
-  const estimate = await client.estimateResourceBudget(
+  (client as any).invoke = async () => 42n;
+  (client as any).lastInvocationMetadata = { txHash, ledger, xdr: xdrString };
+
+  const result = await client.createJob(
     Keypair.random(),
     Keypair.random().publicKey(),
     Keypair.random().publicKey(),
     TESTNET.usdcToken,
     1_000n,
-    "estimate",
-    { safetyMarginBps: 500 },
+    "test job",
+    { returnMetadata: true },
   );
 
-  assert.equal(estimate.safetyMarginBps, 500);
-  assert.equal(estimate.estimatedFee, "2625");
+  assert.ok(result && typeof result === "object");
+  assert.equal((result as any).result, 42n);
+  assert.equal((result as any).txHash, txHash);
+  assert.equal((result as any).ledger, ledger);
+  assert.equal((result as any).xdr, xdrString);
 
   client.disconnect();
 });
 
-test("estimateResourceBudget rejects an out-of-range safety margin", async () => {
+test("submit returns metadata when returnMetadata is true and bare result otherwise", async () => {
   const client = new CommerceClient({
     ...TESTNET,
     rpcUrl: "https://example.invalid",
   });
 
-  const args = [
-    Keypair.random(),
-    Keypair.random().publicKey(),
-    Keypair.random().publicKey(),
-    TESTNET.usdcToken,
-    1_000n,
-    "estimate",
-  ] as const;
+  const txHash = "cd".repeat(32);
+  (client as any).invoke = async () => true;
+  (client as any).lastInvocationMetadata = { txHash, ledger: 7, xdr: "BBBB" };
 
-  await assert.rejects(
-    client.estimateResourceBudget(...args, { safetyMarginBps: -1 }),
-    /safetyMarginBps/i,
-  );
-  await assert.rejects(
-    client.estimateResourceBudget(...args, { safetyMarginBps: 10_001 }),
-    /safetyMarginBps/i,
-  );
+  const provider = Keypair.random();
+  const hash = client.computeDeliverableHash(Buffer.from("deliverable"));
+
+  const bare = await client.submit(provider, 1n, "https://example.com/d", hash);
+  assert.equal(bare, true);
+
+  const withMeta = await client.submit(provider, 1n, "https://example.com/d", hash, {
+    returnMetadata: true,
+  });
+  assert.equal((withMeta as any).result, true);
+  assert.equal((withMeta as any).txHash, txHash);
+  assert.equal((withMeta as any).ledger, 7);
+  assert.equal((withMeta as any).xdr, "BBBB");
 
   client.disconnect();
 });
 
-test("estimateResourceBudget propagates simulation failures as typed errors", async () => {
+// ---------------------------------------------------------------------------
+// #1112 — idempotent transaction submission helper
+// ---------------------------------------------------------------------------
+
+test("submitSignedXdr returns the cached hash for a duplicate signed XDR without resending", async () => {
   const client = new CommerceClient({
     ...TESTNET,
     rpcUrl: "https://example.invalid",
   });
 
-  (client as any).simulateDryRun = async () => {
-    throw new SimulationError("simulation failed", { error: "HostError" }, "AAAA...");
+  let sendCount = 0;
+  const expectedHash = "ef".repeat(32);
+  (client as any).sendSignedTransaction = async () => {
+    sendCount += 1;
+    return { hash: expectedHash, ledger: 99, xdr: "CCCC" };
   };
 
-  await assert.rejects(
-    client.estimateResourceBudget(
-      Keypair.random(),
-      Keypair.random().publicKey(),
-      Keypair.random().publicKey(),
-      TESTNET.usdcToken,
-      1_000n,
-      "estimate",
-    ),
-    (err: unknown) => {
-      assert.ok(err instanceof SimulationError);
-      return true;
-    },
-  );
+  const signedXdr = "AAAAAgAAAABsigned-transaction-xdr";
+
+  const first = await client.submitSignedXdr(signedXdr);
+  assert.equal(first, expectedHash);
+  assert.equal(sendCount, 1);
+
+  // Submitting the exact same signed XDR again must not hit the network.
+  const second = await client.submitSignedXdr(signedXdr);
+  assert.equal(second, expectedHash);
+  assert.equal(sendCount, 1);
+
+  client.disconnect();
+});
+
+test("submitSignedXdr returns metadata for duplicates when returnMetadata is true", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  let sendCount = 0;
+  const expectedHash = "12".repeat(32);
+  (client as any).sendSignedTransaction = async () => {
+    sendCount += 1;
+    return { hash: expectedHash, ledger: 55, xdr: "DDDD" };
+  };
+
+  const signedXdr = "AAAAAgAAAABanother-signed-xdr";
+
+  await client.submitSignedXdr(signedXdr);
+  const meta = await client.submitSignedXdr(signedXdr, { returnMetadata: true });
+
+  assert.equal(sendCount, 1);
+  assert.equal((meta as any).result, expectedHash);
+  assert.equal((meta as any).txHash, expectedHash);
+  assert.equal((meta as any).ledger, 55);
+  assert.equal((meta as any).xdr, "DDDD");
+
+  client.disconnect();
+});
+
+test("submitSignedXdr rejects an empty signed XDR before touching the network", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  let sendCount = 0;
+  (client as any).sendSignedTransaction = async () => {
+    sendCount += 1;
+    return { hash: "00", ledger: 1, xdr: "" };
+  };
+
+  await assert.rejects(client.submitSignedXdr(""), /signed xdr/i);
+  assert.equal(sendCount, 0);
 
   client.disconnect();
 });

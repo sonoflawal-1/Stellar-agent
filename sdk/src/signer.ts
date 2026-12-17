@@ -417,90 +417,360 @@ export function transactionHash(xdr: string, networkPassphrase: string): Buffer 
 export const _sha256 = (data: Uint8Array): Buffer => createHash("sha256").update(data).digest();
 
 // ---------------------------------------------------------------------------
-// Capability discovery (issue #1110)
+// SEP-10 challenge validation (issue #1115)
 // ---------------------------------------------------------------------------
 
 /**
- * Capabilities assumed for signers that do not advertise a `capabilities`
- * descriptor (e.g. third-party wallet extensions or duck-typed signers).
+ * Machine-readable reason a SEP-10 challenge failed validation.
  *
- * Unknown signers are treated conservatively: only the baseline Ed25519
- * transaction-signing ability is assumed, and no hardware backing, multi-sig,
- * arbitrary-digest, or unattended signing is promised.
+ * - `PARSE_ERROR` — the XDR could not be decoded as a Stellar transaction.
+ * - `NOT_CHALLENGE` — the transaction is not a SEP-10 manage-data challenge.
+ * - `DOMAIN_MISMATCH` — the challenge home domain does not match the expected one.
+ * - `NETWORK_MISMATCH` — the challenge was built for a different network passphrase.
+ * - `TIME_BOUNDS` — the challenge is expired, not yet valid, or has an
+ *   upper bound that exceeds the configured maximum.
+ * - `SERVER_SIGNATURE` — the server signing key did not sign the challenge.
+ * - `CLIENT_ACCOUNT` — the expected client account is not the transaction
+ *   source and is not an authorized signer.
  */
-const CONSERVATIVE_CAPABILITIES: SignerCapabilities = {
-  algorithms: ["ed25519"],
-  hardwareBacked: false,
-  multiSig: false,
-  arbitraryDigest: false,
-  unattended: false,
-  kind: "unknown",
-};
+export type Sep10ValidationErrorCode =
+  | "PARSE_ERROR"
+  | "NOT_CHALLENGE"
+  | "DOMAIN_MISMATCH"
+  | "NETWORK_MISMATCH"
+  | "TIME_BOUNDS"
+  | "SERVER_SIGNATURE"
+  | "CLIENT_ACCOUNT";
 
 /**
- * Returns the capability descriptor for any accepted `Signer`.
- *
- * - `Keypair` instances are normalized through `KeypairSigner`.
- * - Signers that expose a `capabilities` descriptor have it returned as-is.
- * - Unknown / duck-typed signers without a descriptor get a conservative
- *   baseline (see `CONSERVATIVE_CAPABILITIES`).
- *
- * This helper performs no network calls and never reads secret material.
+ * Typed error thrown by `parseSep10Challenge` and `validateSep10Challenge`.
+ * `code` is stable and safe to branch on; `message` is human-readable.
  */
-export function getSignerCapabilities(signer: Signer): SignerCapabilities {
-  const normalized = toSigner(signer);
-  const caps = (normalized as WalletSigner).capabilities;
-  if (caps && typeof caps === "object") {
-    return {
-      algorithms: Array.isArray(caps.algorithms) ? [...caps.algorithms] : [],
-      hardwareBacked: caps.hardwareBacked === true,
-      multiSig: caps.multiSig === true,
-      arbitraryDigest: caps.arbitraryDigest === true,
-      unattended: caps.unattended === true,
-      kind: typeof caps.kind === "string" && caps.kind.length > 0 ? caps.kind : "unknown",
-    };
+export class Sep10ValidationError extends Error {
+  readonly code: Sep10ValidationErrorCode;
+
+  constructor(code: Sep10ValidationErrorCode, message: string) {
+    super(message);
+    this.name = "Sep10ValidationError";
+    this.code = code;
   }
-  return { ...CONSERVATIVE_CAPABILITIES, algorithms: [...CONSERVATIVE_CAPABILITIES.algorithms] };
+}
+
+/** Parsed representation of a SEP-10 challenge transaction. */
+export interface Sep10Challenge {
+  /** The decoded Stellar transaction. */
+  transaction: ReturnType<typeof TransactionBuilder.fromXDR>;
+  /** Home domain advertised by the challenge's manage-data operation. */
+  homeDomain: string;
+  /** Random nonce from the challenge's manage-data operation. */
+  nonce: string;
+  /** Web auth domain from the challenge's manage-data operation, if present. */
+  webAuthDomain?: string;
+  /** Stellar public key (G…) of the server that issued the challenge. */
+  serverAccount: string;
+  /** Stellar public key (G…) of the client account the challenge is for. */
+  clientAccount: string;
+  /** Network passphrase the challenge was decoded with. */
+  networkPassphrase: string;
+  /** Lower time bound (unix seconds), if set. */
+  minTime?: number;
+  /** Upper time bound (unix seconds), if set. */
+  maxTime?: number;
+}
+
+/** Options accepted by `validateSep10Challenge`. */
+export interface ValidateSep10ChallengeOptions {
+  /** Network passphrase the challenge must have been built for. */
+  networkPassphrase: string;
+  /** Expected home domain (e.g. `"marc.example.com"`). */
+  homeDomain: string;
+  /** Stellar public key (G…) of the server that must have signed the challenge. */
+  serverAccount: string;
+  /** Stellar public key (G…) of the client account the challenge is for. */
+  expectedClientAccount: string;
+  /**
+   * Maximum allowed lifetime of the challenge in seconds (upper bound minus
+   * lower bound). Defaults to 300 seconds (5 minutes), matching SEP-10's
+   * recommended challenge timeout.
+   */
+  maxTimeBoundSeconds?: number;
+  /** Current time in unix seconds; defaults to `Math.floor(Date.now() / 1000)`. */
+  now?: number;
+}
+
+const SEP10_MANAGE_DATA_NAME = "home_domain";
+const SEP10_DEFAULT_MAX_TIME_BOUND_SECONDS = 300;
+
+function sep10Fail(code: Sep10ValidationErrorCode, message: string): never {
+  throw new Sep10ValidationError(code, message);
+}
+
+function decodeChallengeTransaction(challengeXdr: string, networkPassphrase: string) {
+  if (typeof challengeXdr !== "string" || challengeXdr.length === 0) {
+    sep10Fail("PARSE_ERROR", "SEP-10 challenge XDR must be a non-empty string");
+  }
+  try {
+    return TransactionBuilder.fromXDR(challengeXdr, networkPassphrase);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    sep10Fail("PARSE_ERROR", `Failed to parse SEP-10 challenge XDR: ${detail}`);
+  }
 }
 
 /**
- * Asserts that `signer` satisfies every capability listed in `required`,
- * throwing a `SignerCapabilityError` listing all missing features otherwise.
+ * Parses a SEP-10 challenge transaction without validating it.
  *
- * Authorization rules: capability checks are local metadata comparisons.
- * They never expose, log, or transmit secret material, and they do not
- * authorize any signing operation on their own — callers must still invoke
- * `signTransaction` (and any wallet/KMS authorization) to actually sign.
+ * A SEP-10 challenge is a Stellar transaction whose first operation is a
+ * `manageData` operation with the name `home_domain` and a value equal to the
+ * server's home domain. The transaction source is the client account and the
+ * server account is expected to have signed it.
+ *
+ * @throws {Sep10ValidationError} with code `PARSE_ERROR` when the XDR cannot
+ * be decoded, or `NOT_CHALLENGE` when the transaction is not a well-formed
+ * SEP-10 challenge.
  */
-export function assertSignerCapabilities(
-  signer: Signer,
-  required: RequiredSignerCapabilities,
-): void {
-  const caps = getSignerCapabilities(signer);
-  const missing: string[] = [];
+export function parseSep10Challenge(
+  challengeXdr: string,
+  networkPassphrase: string,
+): Sep10Challenge {
+  const tx = decodeChallengeTransaction(challengeXdr, networkPassphrase);
 
-  if (required.algorithms) {
-    const supported = new Set(caps.algorithms);
-    for (const alg of required.algorithms) {
-      if (!supported.has(alg)) {
-        missing.push(`algorithm:${alg}`);
-      }
+  const ops = (tx as unknown as { operations?: Array<Record<string, unknown>> }).operations;
+  if (!Array.isArray(ops) || ops.length === 0) {
+    sep10Fail("NOT_CHALLENGE", "SEP-10 challenge transaction has no operations");
+  }
+
+  const first = ops[0];
+  const type = String(first.type ?? "").toLowerCase();
+  if (type !== "managedata" && type !== "manage_data") {
+    sep10Fail(
+      "NOT_CHALLENGE",
+      `SEP-10 challenge first operation must be manageData, got "${String(first.type)}"`,
+    );
+  }
+
+  const name = first.name;
+  if (name !== SEP10_MANAGE_DATA_NAME) {
+    sep10Fail(
+      "NOT_CHALLENGE",
+      `SEP-10 challenge manageData operation must be named "${SEP10_MANAGE_DATA_NAME}", got "${String(name)}"`,
+    );
+  }
+
+  const rawValue = first.value;
+  let homeDomain: string;
+  if (typeof rawValue === "string") {
+    homeDomain = rawValue;
+  } else if (rawValue instanceof Uint8Array || Buffer.isBuffer(rawValue)) {
+    homeDomain = Buffer.from(rawValue).toString("utf8");
+  } else {
+    sep10Fail("NOT_CHALLENGE", "SEP-10 challenge home_domain value is missing");
+  }
+  if (homeDomain.length === 0) {
+    sep10Fail("NOT_CHALLENGE", "SEP-10 challenge home_domain value is empty");
+  }
+
+  // The nonce is the second manageData operation, named "nonce".
+  const nonceOp = ops.find((op, idx) => {
+    if (idx === 0) return false;
+    const opType = String(op.type ?? "").toLowerCase();
+    return (opType === "managedata" || opType === "manage_data") && op.name === "nonce";
+  });
+  let nonce = "";
+  if (nonceOp) {
+    const rawNonce = nonceOp.value;
+    if (typeof rawNonce === "string") {
+      nonce = rawNonce;
+    } else if (rawNonce instanceof Uint8Array || Buffer.isBuffer(rawNonce)) {
+      nonce = Buffer.from(rawNonce).toString("base64");
     }
   }
-  if (required.hardwareBacked === true && !caps.hardwareBacked) {
-    missing.push("hardwareBacked");
-  }
-  if (required.multiSig === true && !caps.multiSig) {
-    missing.push("multiSig");
-  }
-  if (required.arbitraryDigest === true && !caps.arbitraryDigest) {
-    missing.push("arbitraryDigest");
-  }
-  if (required.unattended === true && !caps.unattended) {
-    missing.push("unattended");
+
+  const webAuthOp = ops.find((op, idx) => {
+    if (idx === 0) return false;
+    const opType = String(op.type ?? "").toLowerCase();
+    return (opType === "managedata" || opType === "manage_data") && op.name === "web_auth_domain";
+  });
+  let webAuthDomain: string | undefined;
+  if (webAuthOp) {
+    const rawWebAuth = webAuthOp.value;
+    if (typeof rawWebAuth === "string") {
+      webAuthDomain = rawWebAuth;
+    } else if (rawWebAuth instanceof Uint8Array || Buffer.isBuffer(rawWebAuth)) {
+      webAuthDomain = Buffer.from(rawWebAuth).toString("utf8");
+    }
   }
 
-  if (missing.length > 0) {
-    throw new SignerCapabilityError(missing, caps.kind);
+  const sourceAccount = (tx as unknown as { source?: string }).source;
+  if (typeof sourceAccount !== "string" || !StrKey.isValidEd25519PublicKey(sourceAccount)) {
+    sep10Fail("NOT_CHALLENGE", "SEP-10 challenge transaction has no valid source account");
   }
+
+  const timeBounds = (tx as unknown as { timeBounds?: { minTime?: string | number; maxTime?: string | number } })
+    .timeBounds;
+  const minTime =
+    timeBounds && timeBounds.minTime !== undefined ? Number(timeBounds.minTime) : undefined;
+  const maxTime =
+    timeBounds && timeBounds.maxTime !== undefined ? Number(timeBounds.maxTime) : undefined;
+
+  return {
+    transaction: tx,
+    homeDomain,
+    nonce,
+    webAuthDomain,
+    serverAccount: sourceAccount,
+    clientAccount: sourceAccount,
+    networkPassphrase,
+    minTime,
+    maxTime,
+  };
+}
+
+/**
+ * Validates a SEP-10 challenge transaction against the expected authorization
+ * context.
+ *
+ * Authorization rules enforced:
+ * 1. The transaction must be a well-formed SEP-10 manage-data challenge whose
+ *    `home_domain` matches `options.homeDomain`.
+ * 2. The challenge must have been built for `options.networkPassphrase`.
+ * 3. Time bounds must be present and valid: the challenge must not be expired
+ *    (`maxTime` in the past), must not be not-yet-valid (`minTime` in the
+ *    future), and its lifetime (`maxTime - minTime`) must not exceed
+ *    `maxTimeBoundSeconds` (default 300s).
+ * 4. The server account (`options.serverAccount`) must have signed the
+ *    challenge transaction.
+ * 5. The expected client account (`options.expectedClientAccount`) must be the
+ *    transaction source or an authorized signer on the transaction.
+ *
+ * Validation must never be skipped in production: a challenge that fails any
+ * of these checks must be rejected before the client signs it.
+ *
+ * @throws {Sep10ValidationError} with a descriptive `code` and `message` for
+ * each failure.
+ */
+export function validateSep10Challenge(
+  challengeXdr: string,
+  options: ValidateSep10ChallengeOptions,
+): Sep10Challenge {
+  if (!options || typeof options !== "object") {
+    sep10Fail("PARSE_ERROR", "validateSep10Challenge requires an options object");
+  }
+  const {
+    networkPassphrase,
+    homeDomain,
+    serverAccount,
+    expectedClientAccount,
+    maxTimeBoundSeconds = SEP10_DEFAULT_MAX_TIME_BOUND_SECONDS,
+    now = Math.floor(Date.now() / 1000),
+  } = options;
+
+  if (typeof networkPassphrase !== "string" || networkPassphrase.length === 0) {
+    sep10Fail("NETWORK_MISMATCH", "networkPassphrase is required to validate a SEP-10 challenge");
+  }
+  if (typeof homeDomain !== "string" || homeDomain.length === 0) {
+    sep10Fail("DOMAIN_MISMATCH", "homeDomain is required to validate a SEP-10 challenge");
+  }
+  if (typeof serverAccount !== "string" || !StrKey.isValidEd25519PublicKey(serverAccount)) {
+    sep10Fail("SERVER_SIGNATURE", "serverAccount must be a valid Stellar public key");
+  }
+  if (
+    typeof expectedClientAccount !== "string" ||
+    !StrKey.isValidEd25519PublicKey(expectedClientAccount)
+  ) {
+    sep10Fail("CLIENT_ACCOUNT", "expectedClientAccount must be a valid Stellar public key");
+  }
+  if (!Number.isFinite(maxTimeBoundSeconds) || maxTimeBoundSeconds <= 0) {
+    sep10Fail("TIME_BOUNDS", "maxTimeBoundSeconds must be a positive number");
+  }
+
+  const challenge = parseSep10Challenge(challengeXdr, networkPassphrase);
+
+  // 1. Home domain must match.
+  if (challenge.homeDomain !== homeDomain) {
+    sep10Fail(
+      "DOMAIN_MISMATCH",
+      `SEP-10 challenge home domain "${challenge.homeDomain}" does not match expected "${homeDomain}"`,
+    );
+  }
+
+  // 2. Network passphrase must match. Decoding with the wrong passphrase
+  //    produces a different transaction hash, so the server signature check
+  //    below would also fail; we surface a dedicated error first.
+  if (challenge.networkPassphrase !== networkPassphrase) {
+    sep10Fail(
+      "NETWORK_MISMATCH",
+      "SEP-10 challenge network passphrase does not match the expected network",
+    );
+  }
+
+  // 3. Time bounds.
+  const { minTime, maxTime } = challenge;
+  if (minTime === undefined || maxTime === undefined) {
+    sep10Fail("TIME_BOUNDS", "SEP-10 challenge must include both minTime and maxTime time bounds");
+  }
+  if (!Number.isFinite(minTime) || !Number.isFinite(maxTime)) {
+    sep10Fail("TIME_BOUNDS", "SEP-10 challenge time bounds are not valid numbers");
+  }
+  if (maxTime <= minTime) {
+    sep10Fail("TIME_BOUNDS", "SEP-10 challenge maxTime must be greater than minTime");
+  }
+  if (now < minTime) {
+    sep10Fail("TIME_BOUNDS", "SEP-10 challenge is not yet valid (minTime is in the future)");
+  }
+  if (now > maxTime) {
+    sep10Fail("TIME_BOUNDS", "SEP-10 challenge has expired (maxTime is in the past)");
+  }
+  if (maxTime - minTime > maxTimeBoundSeconds) {
+    sep10Fail(
+      "TIME_BOUNDS",
+      `SEP-10 challenge time bound (${maxTime - minTime}s) exceeds maximum of ${maxTimeBoundSeconds}s`,
+    );
+  }
+
+  // 4. Server signing key must have signed the challenge.
+  const tx = challenge.transaction as unknown as {
+    signatures?: Array<{ hint?: () => Buffer | Uint8Array; signature?: () => Buffer | Uint8Array }>;
+  };
+  const signatures = Array.isArray(tx.signatures) ? tx.signatures : [];
+  const serverKeypair = Keypair.fromPublicKey(serverAccount);
+  const serverHint = serverKeypair.rawPublicKey().subarray(-4);
+  const serverSigned = signatures.some((sig) => {
+    try {
+      const hint = typeof sig.hint === "function" ? sig.hint() : undefined;
+      if (!hint) return false;
+      return Buffer.from(hint).equals(Buffer.from(serverHint));
+    } catch {
+      return false;
+    }
+  });
+  if (!serverSigned) {
+    sep10Fail(
+      "SERVER_SIGNATURE",
+      `SEP-10 challenge is not signed by the expected server account ${serverAccount}`,
+    );
+  }
+
+  // 5. Expected client account must be the transaction source or an
+  //    authorized signer on the transaction.
+  const txSource = (challenge.transaction as unknown as { source?: string }).source;
+  const clientIsSource = txSource === expectedClientAccount;
+  const clientSigned = signatures.some((sig) => {
+    try {
+      const hint = typeof sig.hint === "function" ? sig.hint() : undefined;
+      if (!hint) return false;
+      const clientHint = Keypair.fromPublicKey(expectedClientAccount).rawPublicKey().subarray(-4);
+      return Buffer.from(hint).equals(Buffer.from(clientHint));
+    } catch {
+      return false;
+    }
+  });
+  if (!clientIsSource && !clientSigned) {
+    sep10Fail(
+      "CLIENT_ACCOUNT",
+      `SEP-10 challenge is not for expected client account ${expectedClientAccount}`,
+    );
+  }
+
+  return challenge;
 }

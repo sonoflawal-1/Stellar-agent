@@ -6,172 +6,47 @@ import { maskSecret } from "./format.js";
 import {
   ContractError,
   MarcApiError,
+  PermanentRpcError,
   SimulationError,
   TransactionTimeoutError,
+  TransientRpcError,
+  classifyRpcError,
   extractContractErrorCode,
   resolveContractErrorExplanation,
+  resolveRetryPolicy,
+  type RetryPolicy,
 } from "./errors.js";
 import { withSpan } from "./tracing.js";
 
 // ---------------------------------------------------------------------------
-// #1111 — Custom RPC headers & request middleware
-// ---------------------------------------------------------------------------
-
-/** Header names that are considered sensitive and cannot be overridden by default. */
-const SENSITIVE_HEADERS = new Set([
-  "authorization",
-  "proxy-authorization",
-  "cookie",
-  "set-cookie",
-  "x-api-key",
-  "x-auth-token",
-]);
-
-/** Header names whose values must be redacted in logs and error messages. */
-const REDACTED_HEADERS = new Set([
-  ...SENSITIVE_HEADERS,
-  "x-secret",
-  "x-access-token",
-]);
-
-/** A single RPC request descriptor passed through the middleware chain. */
-export interface RpcRequestContext {
-  /** Logical operation name (e.g. `"soroban.simulate"`). */
-  operation: string;
-  /** Target RPC URL, when known. */
-  url?: string;
-  /** Mutable headers that will be sent with the request. */
-  headers: Record<string, string>;
-}
-
-/** Middleware invoked around every RPC call. */
-export type RpcMiddleware = (
-  ctx: RpcRequestContext,
-  next: () => Promise<unknown>,
-) => Promise<unknown>;
-
-/** Options controlling custom header behaviour. */
-export interface RpcHeaderOptions {
-  /** Custom headers merged into every RPC request. */
-  headers?: Record<string, string>;
-  /** Allow overriding sensitive headers (Authorization, Cookie, X-Api-Key, ...). */
-  allowSensitiveHeaderOverride?: boolean;
-}
-
-/** Redact the value of a header when its name is sensitive. */
-function redactHeaderValue(name: string, value: string): string {
-  return REDACTED_HEADERS.has(name.toLowerCase()) ? "***" : value;
-}
-
-/** Return a copy of `headers` with sensitive values redacted. */
-function redactHeaders(headers: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) {
-    out[k] = redactHeaderValue(k, v);
-  }
-  return out;
-}
-
-/**
- * Validate and normalize configured custom headers. Throws when a sensitive
- * header is supplied without `allowSensitiveHeaderOverride: true`.
- */
-function normalizeCustomHeaders(opts: RpcHeaderOptions): Record<string, string> {
-  const out: Record<string, string> = {};
-  const headers = opts.headers ?? {};
-  for (const [rawName, value] of Object.entries(headers)) {
-    const name = rawName.trim();
-    if (!name) continue;
-    if (SENSITIVE_HEADERS.has(name.toLowerCase()) && !opts.allowSensitiveHeaderOverride) {
-      throw new Error(
-        `Refusing to override sensitive RPC header "${name}". ` +
-          `Set allowSensitiveHeaderOverride: true to permit this.`,
-      );
-    }
-    out[name] = String(value);
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------------------
-// #1109 — Transaction resource-budget estimator
-// ---------------------------------------------------------------------------
-
-/** Resource usage extracted from a simulation, before safety margins. */
-export interface ResourceBudgetEstimate {
-  /** Estimated CPU instructions. */
-  cpuInstructions: bigint;
-  /** Estimated memory bytes. */
-  memoryBytes: bigint;
-  /** Minimum resource fee (stroops) reported by simulation. */
-  minResourceFee: bigint;
-  /** Safety margin applied (as a fraction, e.g. 0.2 for 20%). */
-  safetyMargin: number;
-  /** CPU instructions after applying the safety margin. */
-  adjustedCpuInstructions: bigint;
-  /** Memory bytes after applying the safety margin. */
-  adjustedMemoryBytes: bigint;
-  /** Resource fee after applying the safety margin. */
-  adjustedMinResourceFee: bigint;
-}
-
-/** Options for {@link BaseClient.estimateResourceBudget}. */
-export interface ResourceBudgetOptions {
-  /**
-   * Safety margin as a fraction in `[0, 1]` (e.g. `0.2` = +20%).
-   * Defaults to `0.1`. Negative values or values greater than `1` are rejected.
-   */
-  safetyMargin?: number;
-}
-
-/** Default safety margin applied by the resource-budget estimator. */
-const DEFAULT_SAFETY_MARGIN = 0.1;
-
-/** Apply a fractional safety margin to a bigint value, rounding up. */
-function applyMargin(value: bigint, margin: number): bigint {
-  if (margin === 0) return value;
-  // Use integer math to avoid floating point drift: value * (1 + margin)
-  const scaled = BigInt(Math.round(margin * 10_000));
-  const numerator = value * (10_000n + scaled);
-  const denominator = 10_000n;
-  return (numerator + denominator - 1n) / denominator;
-}
-=======
 
 // ---------------------------------------------------------------------------
 // #949 — Retry with jittered backoff helpers
+// #949 / #1113 — Retry with jittered backoff helpers
 // ---------------------------------------------------------------------------
 
 /** Default number of retry attempts when `cfg.maxRetries` is not set. */
 const DEFAULT_MAX_RETRIES = 3;
-/** Base delay (ms) for exponential backoff. */
-const BASE_RETRY_DELAY_MS = 200;
-/** Upper bound (ms) for a single backoff delay. */
-const MAX_RETRY_DELAY_MS = 5_000;
 
 /**
- * Returns true when an error should be retried: HTTP 429 (rate limited),
- * HTTP 5xx (server error), or a transient network failure.
+ * Returns true when an error should be retried. Delegates to the typed
+ * classifier in `errors.ts` (#1113) so that transient/permanent classification
+ * is shared across the SDK.
  */
 function isRetryableError(err: unknown): boolean {
-  if (!err) return false;
-  const anyErr = err as { status?: number; response?: { status?: number }; message?: string };
-  const status = anyErr.status ?? anyErr.response?.status;
-  if (typeof status === "number") {
-    return status === 429 || (status >= 500 && status <= 599);
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  return /429|rate.?limit|too many requests|5\d\d|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|network|fetch failed|timeout/i.test(
-    msg,
-  );
+  return classifyRpcError(err).retryable;
 }
 
 /**
  * Compute a jittered exponential backoff delay for the given attempt (0-based).
  * Uses "full jitter": a random value in `[0, base * 2^attempt]`, capped.
  */
-function backoffDelay(attempt: number): number {
-  const ceiling = Math.min(BASE_RETRY_DELAY_MS * Math.pow(2, attempt), MAX_RETRY_DELAY_MS);
+function backoffDelay(attempt: number, policy?: RetryPolicy): number {
+  const resolved = resolveRetryPolicy(policy);
+  const ceiling = Math.min(
+    resolved.baseDelayMs * Math.pow(2, attempt),
+    resolved.maxDelayMs,
+  );
   return Math.floor(Math.random() * ceiling);
 }
 
@@ -240,15 +115,22 @@ export class RpcFailoverPool {
   private readonly maxConsecutiveFailures: number;
   private readonly probeIntervalMs: number;
   private readonly maxRetries: number;
+  private readonly retryPolicy: RetryPolicy;
 
   constructor(
     urls: string[],
-    opts: { maxConsecutiveFailures?: number; probeIntervalMs?: number; maxRetries?: number } = {},
+    opts: {
+      maxConsecutiveFailures?: number;
+      probeIntervalMs?: number;
+      maxRetries?: number;
+      retryPolicy?: RetryPolicy;
+    } = {},
   ) {
     if (urls.length === 0) throw new Error("RpcFailoverPool requires at least one URL");
     this.maxConsecutiveFailures = opts.maxConsecutiveFailures ?? 3;
     this.probeIntervalMs = opts.probeIntervalMs ?? 30_000;
-    this.maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryPolicy = resolveRetryPolicy(opts.retryPolicy);
+    this.maxRetries = opts.maxRetries ?? this.retryPolicy.maxRetries ?? DEFAULT_MAX_RETRIES;
 
     this.endpoints = urls.map((url) => ({
       url,
@@ -327,17 +209,30 @@ export class RpcFailoverPool {
           ep.healthy = false;
         }
         // Only retry transient failures; surface permanent errors immediately.
-        if (!isRetryableError(err) || attempt === maxAttempts - 1) {
-          throw err;
+        const classified = classifyRpcError(err);
+        if (!classified.retryable) {
+          throw classified.permanent
+            ? new PermanentRpcError(classified.message, { cause: err, status: classified.status })
+            : err;
+        }
+        if (attempt === maxAttempts - 1) {
+          throw new TransientRpcError(classified.message, {
+            cause: err,
+            status: classified.status,
+            attempts: attempt + 1,
+          });
         }
         // Jittered exponential backoff before rotating to the next endpoint.
-        await new Promise((r) => setTimeout(r, backoffDelay(attempt)));
+        await new Promise((r) => setTimeout(r, backoffDelay(attempt, this.retryPolicy)));
       }
     }
 
-    throw lastErr instanceof Error
-      ? lastErr
-      : new Error("RpcFailoverPool: all endpoints failed");
+    const classified = classifyRpcError(lastErr);
+    throw new TransientRpcError(classified.message, {
+      cause: lastErr,
+      status: classified.status,
+      attempts: maxAttempts,
+    });
   }
 
   /** Re-test any unhealthy endpoints and restore them if they respond. */
@@ -501,6 +396,14 @@ function isBadSequenceError(err: unknown): boolean {
   return /txBAD_SEQ|bad[_ ]?seq|bad sequence/i.test(msg);
 }
 
+/** Record of an idempotent logical operation (#1112). */
+interface IdempotentOperation {
+  publicKey: string;
+  promise: Promise<unknown>;
+  completed: boolean;
+  result: unknown;
+}
+
 // ---------------------------------------------------------------------------
 
 /**
@@ -533,10 +436,8 @@ export abstract class BaseClient {
   protected rpcPool?: RpcFailoverPool;
   /** Client-side sequence number tracker preventing txBAD_SEQ on rapid calls (#789). */
   protected sequenceManager: AccountSequenceManager;
-  /** Normalized custom RPC headers (#1111). */
-  private readonly customHeaders: Record<string, string>;
-  /** Ordered request/response middleware chain (#1111). */
-  private readonly middleware: RpcMiddleware[] = [];
+  /** In-memory registry of idempotent logical operations (#1112). */
+  private idempotentOps = new Map<string, IdempotentOperation>();
 
   /**
    * @param cfg - SDK configuration including the RPC URL(s), network passphrase,
@@ -559,6 +460,7 @@ export abstract class BaseClient {
       maxConsecutiveFailures: 3,
       probeIntervalMs: 30_000,
       maxRetries: cfg.maxRetries ?? DEFAULT_MAX_RETRIES,
+      retryPolicy: cfg.retryPolicy,
     });
 
     // `this.server` points to the first URL for legacy internal methods that
@@ -723,6 +625,31 @@ export abstract class BaseClient {
     txLabel: string,
     options: { memo?: string } = {},
   ): Promise<T> {
+    const { result } = await this.invokeWithMetadata(signer, op, decode, txLabel, options);
+    return result;
+  }
+
+  /**
+   * #1114 — Invoke a contract operation and return detailed invocation
+   * metadata alongside the decoded result.
+   *
+   * @param signer - The signer that signs and pays fees for the transaction.
+   * @param op - The pre-built Soroban contract operation to include.
+   * @param decode - Decoder applied to the transaction's return ScVal.
+   * @param txLabel - Short label passed to the `onTx` callback.
+   * @param options - Optional memo and `returnMetadata` flag.
+   * @returns The decoded result plus `{ txHash, ledger, xdr }` metadata.
+   */
+  protected async invokeWithMetadata<T>(
+    signer: Signer,
+    op: xdr.Operation,
+    decode: (scVal: xdr.ScVal) => T,
+    txLabel: string,
+    options: { memo?: string; returnMetadata?: boolean } = {},
+  ): Promise<{
+    result: T;
+    metadata: { txHash: string; ledger?: number; xdr?: string };
+  }> {
     const walletSigner = toSigner(signer);
     const contractAddr =
       txLabel === "identity" ? this.cfg.identityContract : this.cfg.commerceContract;
@@ -732,6 +659,7 @@ export abstract class BaseClient {
     const maxSeqRetries = 3;
     let sent: rpc.Api.SendTransactionResponse | undefined;
     let tx: ReturnType<TransactionBuilder["build"]> | undefined;
+    let signedXdrForMeta: string | undefined;
 
     for (let attempt = 0; attempt <= maxSeqRetries; attempt++) {
       // Allocate the next sequence number atomically. The first call fetches
@@ -751,6 +679,7 @@ export abstract class BaseClient {
       const signedXdr = await walletSigner.signTransaction(prepared.toXDR(), {
         networkPassphrase: this.cfg.networkPassphrase,
       });
+      signedXdrForMeta = signedXdr;
       const signedTx = TransactionBuilder.fromXDR(signedXdr, this.cfg.networkPassphrase);
 
       try {
@@ -820,7 +749,106 @@ export abstract class BaseClient {
       throw wrapContractError(new Error(rawDetail), contractAddr, this.cfg.identityContract);
     }
     this.cfg.onTx?.(sent.hash, txLabel);
-    return decode(getResp.returnValue!);
+    const success = getResp as rpc.Api.GetSuccessfulTransactionResponse;
+    const ledger = (success as { ledger?: number }).ledger;
+    const xdrStr = signedXdrForMeta ?? tx.toXDR();
+    return {
+      result: decode(getResp.returnValue!),
+      metadata: { txHash: sent.hash, ledger, xdr: xdrStr },
+    };
+  }
+
+  /**
+   * #1112 — Idempotent transaction submission helper.
+   *
+   * Recovers from uncertain submission timeouts without duplicating logical
+   * operations. An in-memory map keyed by `idempotencyKey` records the
+   * signer's public key, the in-flight promise, and the completed result.
+   *
+   * ### Behaviour
+   * - Duplicate calls with the same key return the cached result (or await the
+   *   in-flight promise) instead of resubmitting.
+   * - If the signer's public key does not match the key recorded for that
+   *   idempotency key, the call is rejected with an authorization error.
+   * - On an uncertain timeout, the transaction status is queried via
+   *   `getTransaction` before resubmitting.
+   *
+   * @param signer - The signer that signs and pays fees for the transaction.
+   * @param op - The pre-built Soroban contract operation to include.
+   * @param options - Idempotency key, optional memo, decoder, and tx label.
+   * @returns The decoded return value of type `T`.
+   */
+  protected async submitIdempotent<T>(
+    signer: Signer,
+    op: xdr.Operation,
+    options: {
+      idempotencyKey: string;
+      memo?: string;
+      decode: (scVal: xdr.ScVal) => T;
+      txLabel?: string;
+    },
+  ): Promise<T> {
+    const walletSigner = toSigner(signer);
+    const key = options.idempotencyKey;
+    const txLabel = options.txLabel ?? "commerce";
+
+    const existing = this.idempotentOps.get(key);
+    if (existing) {
+      if (existing.publicKey !== walletSigner.publicKey) {
+        throw new Error(
+          `submitIdempotent: unauthorized signer for idempotency key "${key}"`,
+        );
+      }
+      if (existing.completed) {
+        return existing.result as T;
+      }
+      return existing.promise as Promise<T>;
+    }
+
+    const promise = (async () => {
+      try {
+        return await this.invoke(
+          walletSigner,
+          op,
+          options.decode,
+          txLabel,
+          options.memo ? { memo: options.memo } : {},
+        );
+      } catch (err) {
+        if (err instanceof TransactionTimeoutError) {
+          // Uncertain submission: check whether the transaction landed before
+          // resubmitting.
+          const status = await this.rpcCall(
+            (s) => s.getTransaction(err.hash),
+            "soroban.getTransaction",
+          );
+          if (status.status === "SUCCESS") {
+            return options.decode(
+              (status as rpc.Api.GetSuccessfulTransactionResponse).returnValue!,
+            );
+          }
+        }
+        throw err;
+      }
+    })();
+
+    const record: IdempotentOperation = {
+      publicKey: walletSigner.publicKey,
+      promise,
+      completed: false,
+      result: undefined,
+    };
+    this.idempotentOps.set(key, record);
+
+    try {
+      const result = await promise;
+      record.completed = true;
+      record.result = result;
+      return result;
+    } catch (err) {
+      this.idempotentOps.delete(key);
+      throw err;
+    }
   }
 
   /**

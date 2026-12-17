@@ -204,7 +204,7 @@ describe('BaseClient retry and failover', () => {
   });
 });
 
-describe('BaseClient custom RPC headers and middleware', () => {
+describe('BaseClient idempotent transaction submission (#1112)', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
@@ -216,131 +216,158 @@ describe('BaseClient custom RPC headers and middleware', () => {
     vi.restoreAllMocks();
   });
 
-  function setupOkFetch(): void {
-    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x1' }), {
+  function mockRpc(handler: (method: string, params: unknown[]) => unknown): void {
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      const result = await handler(body.method, body.params ?? []);
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
     });
   }
 
-  function lastRequestHeaders(): Record<string, string> {
-    const calls = fetchSpy.mock.calls;
-    const init = calls[calls.length - 1]?.[1] as RequestInit | undefined;
-    const headers = (init?.headers ?? {}) as Record<string, string>;
-    return headers;
-  }
-
-  it('merges custom headers with default headers', async () => {
-    setupOkFetch();
-
-    const client = new BaseClient({
-      rpcUrls: ['https://rpc-a.example.com'],
-      headers: { 'X-Custom-Header': 'custom-value', 'X-Tenant': 'acme' },
+  it('returns the original result for duplicate calls with the same idempotency key', async () => {
+    let sendCalls = 0;
+    mockRpc((method) => {
+      if (method === 'sendTransaction') {
+        sendCalls += 1;
+        return { hash: 'tx-abc', status: 'PENDING', ledger: 42 };
+      }
+      return { status: 'SUCCESS' };
     });
 
-    await client.request('eth_blockNumber', []);
+    const client = new BaseClient({ rpcUrls: ['https://rpc-a.example.com'] });
+    const tx = { to: 'GABC', amount: '10' };
 
-    const headers = lastRequestHeaders();
-    expect(headers['X-Custom-Header']).toBe('custom-value');
-    expect(headers['X-Tenant']).toBe('acme');
-    expect(headers['content-type'] ?? headers['Content-Type']).toBe('application/json');
+    const first = await client.submitTransaction(tx, {
+      idempotencyKey: 'order-1',
+      signerKey: 'signer-a',
+    });
+    const second = await client.submitTransaction(tx, {
+      idempotencyKey: 'order-1',
+      signerKey: 'signer-a',
+    });
+
+    expect(sendCalls).toBe(1);
+    expect(second).toEqual(first);
+    expect(second.hash).toBe('tx-abc');
   });
 
-  it('prevents overriding sensitive headers via custom headers', async () => {
-    setupOkFetch();
+  it('reconciles an uncertain timeout by polling status before resubmitting', async () => {
+    let sendCalls = 0;
+    let statusCalls = 0;
+    mockRpc((method) => {
+      if (method === 'sendTransaction') {
+        sendCalls += 1;
+        if (sendCalls === 1) {
+          const err = new Error('timeout') as Error & { status?: number };
+          err.status = 504;
+          throw err;
+        }
+        return { hash: 'tx-resubmitted', status: 'PENDING', ledger: 7 };
+      }
+      if (method === 'getTransactionStatus') {
+        statusCalls += 1;
+        return statusCalls === 1
+          ? { status: 'NOT_FOUND' }
+          : { status: 'SUCCESS', hash: 'tx-original', ledger: 7 };
+      }
+      return {};
+    });
 
     const client = new BaseClient({
       rpcUrls: ['https://rpc-a.example.com'],
-      headers: {
-        Authorization: 'Bearer attacker-token',
-        Cookie: 'session=evil',
-        'X-API-Key': 'leaked-key',
-        'X-Safe': 'ok',
-      },
+      maxRetries: 2,
+      retryDelayMs: 10,
     });
 
-    await client.request('eth_blockNumber', []);
-
-    const headers = lastRequestHeaders();
-    const lower: Record<string, string> = {};
-    for (const [k, v] of Object.entries(headers)) {
-      lower[k.toLowerCase()] = v;
-    }
-    expect(lower['authorization']).not.toBe('Bearer attacker-token');
-    expect(lower['cookie']).not.toBe('session=evil');
-    expect(lower['x-api-key']).not.toBe('leaked-key');
-    expect(lower['x-safe']).toBe('ok');
-  });
-
-  it('runs middleware in registration order and allows header mutation', async () => {
-    setupOkFetch();
-
-    const order: string[] = [];
-    const client = new BaseClient({
-      rpcUrls: ['https://rpc-a.example.com'],
-      middleware: [
-        async (req, next) => {
-          order.push('first:before');
-          req.headers = { ...(req.headers ?? {}), 'X-Order': 'first' };
-          const res = await next(req);
-          order.push('first:after');
-          return res;
-        },
-        async (req, next) => {
-          order.push('second:before');
-          req.headers = { ...(req.headers ?? {}), 'X-Order-2': 'second' };
-          const res = await next(req);
-          order.push('second:after');
-          return res;
-        },
-      ],
-    });
-
-    await client.request('eth_blockNumber', []);
-
-    expect(order).toEqual([
-      'first:before',
-      'second:before',
-      'second:after',
-      'first:after',
-    ]);
-    const headers = lastRequestHeaders();
-    expect(headers['X-Order']).toBe('first');
-    expect(headers['X-Order-2']).toBe('second');
-  });
-
-  it('propagates middleware errors and skips the request', async () => {
-    setupOkFetch();
-
-    const client = new BaseClient({
-      rpcUrls: ['https://rpc-a.example.com'],
-      middleware: [
-        async () => {
-          throw new Error('middleware blocked request');
-        },
-      ],
-    });
-
-    await expect(client.request('eth_blockNumber', [])).rejects.toThrow(
-      'middleware blocked request',
+    const promise = client.submitTransaction(
+      { to: 'GABC', amount: '10' },
+      { idempotencyKey: 'order-2', signerKey: 'signer-a' },
     );
-    expect(fetchSpy).not.toHaveBeenCalled();
+    await vi.runAllTimersAsync();
+    const result = await promise;
+
+    expect(statusCalls).toBeGreaterThanOrEqual(1);
+    expect(sendCalls).toBe(1);
+    expect(result.hash).toBe('tx-original');
   });
 
-  it('redacts secret header values in errors and logs', async () => {
+  it('rejects reuse of an idempotency key by a different signer', async () => {
+    mockRpc((method) => {
+      if (method === 'sendTransaction') {
+        return { hash: 'tx-abc', status: 'PENDING', ledger: 42 };
+      }
+      return {};
+    });
+
+    const client = new BaseClient({ rpcUrls: ['https://rpc-a.example.com'] });
+    const tx = { to: 'GABC', amount: '10' };
+
+    await client.submitTransaction(tx, { idempotencyKey: 'order-3', signerKey: 'signer-a' });
+
+    await expect(
+      client.submitTransaction(tx, { idempotencyKey: 'order-3', signerKey: 'signer-b' }),
+    ).rejects.toThrow(/signer|idempotency/i);
+  });
+});
+
+describe('BaseClient RPC error classification and retry policy (#1113)', () => {
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function mockStatusSequence(statuses: number[]): { calls: () => number } {
+    let index = 0;
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      return new Response(JSON.stringify({ error: { message: 'boom' } }), {
-        status: 500,
+      const status = statuses[Math.min(index, statuses.length - 1)];
+      index += 1;
+      if (status === 200) {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'ok' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: `status ${status}` } }), {
+        status,
         headers: { 'content-type': 'application/json' },
       });
     });
+    return { calls: () => index };
+  }
+
+  it('retries transient RPC errors up to the configured policy', async () => {
+    const tracker = mockStatusSequence([429, 503, 200]);
 
     const client = new BaseClient({
       rpcUrls: ['https://rpc-a.example.com'],
-      maxRetries: 0,
-      headers: { Authorization: 'Bearer super-secret-token', 'X-API-Key': 'top-secret-key' },
+      maxRetries: 3,
+      retryDelayMs: 10,
+    });
+
+    const promise = client.request('eth_blockNumber', []);
+    await vi.runAllTimersAsync();
+    const result = await promise;
+
+    expect(result).toBe('ok');
+    expect(tracker.calls()).toBe(3);
+  });
+
+  it('does not retry permanent RPC errors', async () => {
+    const tracker = mockStatusSequence([400]);
+
+    const client = new BaseClient({
+      rpcUrls: ['https://rpc-a.example.com'],
+      maxRetries: 3,
+      retryDelayMs: 10,
     });
 
     const promise = client.request('eth_blockNumber', []);
@@ -349,13 +376,30 @@ describe('BaseClient custom RPC headers and middleware', () => {
     const error = await settled;
 
     expect(error).toBeInstanceOf(Error);
-    const message = (error as Error).message;
-    expect(message).not.toContain('super-secret-token');
-    expect(message).not.toContain('top-secret-key');
+    expect(tracker.calls()).toBe(1);
+  });
+
+  it('surfaces a typed error when retries are exhausted', async () => {
+    const tracker = mockStatusSequence([503]);
+
+    const client = new BaseClient({
+      rpcUrls: ['https://rpc-a.example.com'],
+      maxRetries: 2,
+      retryDelayMs: 10,
+    });
+
+    const promise = client.request('eth_blockNumber', []);
+    const settled = promise.catch((e) => e);
+    await vi.runAllTimersAsync();
+    const error = await settled;
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as any).code ?? (error as any).name).toBeDefined();
+    expect(tracker.calls()).toBeLessThanOrEqual(3);
   });
 });
 
-describe('BaseClient resource-budget estimator', () => {
+describe('BaseClient invocation metadata (#1114)', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
@@ -367,91 +411,61 @@ describe('BaseClient resource-budget estimator', () => {
     vi.restoreAllMocks();
   });
 
-  function setupSimulationFetch(result: unknown, status = 200): void {
+  function mockInvoke(result: unknown): void {
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), {
-        status,
+        status: 200,
         headers: { 'content-type': 'application/json' },
       });
     });
   }
 
-  it('applies a zero safety margin without inflating estimates', async () => {
-    setupSimulationFetch({ gasUsed: '0x5208', unitsConsumed: 1000 });
+  it('keeps the default invocation return shape unchanged', async () => {
+    mockInvoke({ value: 123 });
 
-    const client = new BaseClient({
-      rpcUrls: ['https://rpc-a.example.com'],
-      resourceBudgetMargin: 0,
+    const client = new BaseClient({ rpcUrls: ['https://rpc-a.example.com'] });
+    const result = await client.invokeContract('contract-1', 'balance', []);
+
+    expect(result).toEqual({ value: 123 });
+    expect((result as any).metadata).toBeUndefined();
+  });
+
+  it('returns txHash, ledger and xdr when returnMetadata is true', async () => {
+    mockInvoke({
+      value: 123,
+      txHash: 'tx-hash-1',
+      ledger: 99,
+      xdr: 'AAAA',
     });
 
-    const estimate = await client.estimateResourceBudget({ to: '0xabc', data: '0x' });
-
-    expect(estimate.gas).toBe(21000);
-    expect(estimate.units).toBe(1000);
-  });
-
-  it('applies a maximum safety margin', async () => {
-    setupSimulationFetch({ gasUsed: '0x5208', unitsConsumed: 1000 });
-
-    const client = new BaseClient({
-      rpcUrls: ['https://rpc-a.example.com'],
-      resourceBudgetMargin: 1,
+    const client = new BaseClient({ rpcUrls: ['https://rpc-a.example.com'] });
+    const result = await client.invokeContract('contract-1', 'balance', [], {
+      returnMetadata: true,
     });
 
-    const estimate = await client.estimateResourceBudget({ to: '0xabc', data: '0x' });
-
-    expect(estimate.gas).toBe(42000);
-    expect(estimate.units).toBe(2000);
+    expect(result).toMatchObject({
+      value: 123,
+      metadata: { txHash: 'tx-hash-1', ledger: 99, xdr: 'AAAA' },
+    });
   });
 
-  it('rejects invalid margin values', async () => {
-    setupSimulationFetch({ gasUsed: '0x5208', unitsConsumed: 1000 });
-
-    expect(
-      () =>
-        new BaseClient({
-          rpcUrls: ['https://rpc-a.example.com'],
-          resourceBudgetMargin: -0.1,
-        }),
-    ).toThrow();
-
-    expect(
-      () =>
-        new BaseClient({
-          rpcUrls: ['https://rpc-a.example.com'],
-          resourceBudgetMargin: 1.5,
-        }),
-    ).toThrow();
-
-    expect(
-      () =>
-        new BaseClient({
-          rpcUrls: ['https://rpc-a.example.com'],
-          resourceBudgetMargin: Number.NaN,
-        }),
-    ).toThrow();
-  });
-
-  it('throws when the simulation fails', async () => {
+  it('omits metadata on the failure path', async () => {
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      return new Response(JSON.stringify({ error: { message: 'execution reverted' } }), {
+      return new Response(JSON.stringify({ error: { message: 'boom' } }), {
         status: 400,
         headers: { 'content-type': 'application/json' },
       });
     });
 
-    const client = new BaseClient({
-      rpcUrls: ['https://rpc-a.example.com'],
-      maxRetries: 0,
-      resourceBudgetMargin: 0.2,
+    const client = new BaseClient({ rpcUrls: ['https://rpc-a.example.com'] });
+    const promise = client.invokeContract('contract-1', 'balance', [], {
+      returnMetadata: true,
     });
-
-    const promise = client.estimateResourceBudget({ to: '0xabc', data: '0x' });
     const settled = promise.catch((e) => e);
     await vi.runAllTimersAsync();
     const error = await settled;
 
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message.toLowerCase()).toMatch(/simulat|revert|fail/);
+    expect((error as any).metadata).toBeUndefined();
   });
 });

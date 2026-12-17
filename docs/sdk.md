@@ -436,6 +436,216 @@ const cfg: MarcConfig = { ...TESTNET, resourceSafetyMargin: 1.5 };
 
 ---
 
+## Idempotent transaction submission
+
+`submitIdempotent` (available on both `IdentityClient` and `CommerceClient`)
+recovers from uncertain submission timeouts without duplicating a logical
+operation. Pass a caller-generated `idempotencyKey` and the helper will:
+
+1. Look up the key in the local idempotency store. If a transaction for that
+   key already confirmed, the stored result is returned without re-submitting.
+2. If a previous attempt is still pending (e.g. the RPC timed out after the
+   transaction was accepted), the helper polls the ledger for the original
+   transaction hash instead of building a new one.
+3. Only when no prior attempt exists does it build, sign and submit a new
+   transaction, recording the key → hash mapping before submission.
+
+```typescript
+import { submitIdempotent } from "marc-stellar-sdk";
+
+const result = await submitIdempotent(commerce, {
+  idempotencyKey: "job-create-7f3a1c", // stable per logical operation
+  build: () => commerce.buildCreateJob(
+    clientKeypair,
+    providerAddress,
+    evaluatorAddress,
+    TESTNET.usdcToken,
+    10_000_000n,
+    "Build a landing page",
+  ),
+  signer: clientKeypair,
+});
+// { hash: "abc123...", ledger: 1234567, reused: false }
+```
+
+### Expected behaviour
+
+| Situation                                        | Behaviour                                                                 |
+| ------------------------------------------------ | ------------------------------------------------------------------------- |
+| Key never seen                                   | Builds, signs and submits; stores `key → hash` before submission.          |
+| Key seen, transaction confirmed                  | Returns the stored result with `reused: true`; no new transaction.         |
+| Key seen, transaction pending / timeout          | Polls for the original hash until confirmed or `timeoutMs` elapses.        |
+| Key seen, transaction failed on-chain            | Throws `BearContractError`; the key is **not** reused for a new attempt.   |
+| Key seen, transaction never made it to the ledger| Safe to retry with the same key; a new transaction is built and submitted. |
+| Concurrent calls with the same key               | Serialized per key; only one submission is made, others await its result.  |
+
+### Authorization rules
+
+- The helper never changes authorization: the transaction is signed by the
+  `signer` you pass, and the contract enforces the same owner/client/provider/
+  evaluator checks as the non-idempotent write methods.
+- `idempotencyKey` is scoped to the signer's public key. A key recorded by one
+  signer cannot be replayed or read by another signer.
+- Keys are opaque strings (recommended: a UUID or a hash of the logical
+  operation inputs). Reusing a key for a *different* operation throws
+  `IdempotencyConflictError` rather than silently returning the old result.
+- The store is in-memory by default; pass `store` (any object implementing
+  `get`/`set`/`delete`) to persist keys across process restarts.
+
+---
+
+## RPC error classification and retry policy
+
+RPC failures are classified into typed errors so callers (and the built-in
+retry loop) can distinguish transient from permanent failures.
+
+| Error class             | Kind        | Typical cause                                              | Retried by default |
+| ----------------------- | ----------- | ---------------------------------------------------------- | ------------------ |
+| `RpcTransientError`     | transient   | HTTP 429, 5xx, network reset, socket timeout               | yes                |
+| `RpcRateLimitError`     | transient   | HTTP 429 with `Retry-After` header                         | yes (honours header) |
+| `RpcTimeoutError`       | transient   | Request exceeded `requestTimeoutMs`                        | yes                |
+| `RpcPermanentError`     | permanent   | HTTP 400/401/403/404, malformed request, invalid params    | no                 |
+| `RpcSimulationError`    | permanent   | Simulation returned a contract error                       | no                 |
+
+All of them extend `MarcRpcError`, which exposes `kind` (`"transient"` |
+`"permanent"`), `status`, `endpoint`, and `retryable`.
+
+```typescript
+import { MarcRpcError, RpcTransientError } from "marc-stellar-sdk";
+
+try {
+  await commerce.getJob(jobId);
+} catch (err) {
+  if (err instanceof MarcRpcError && err.kind === "transient") {
+    // safe to retry later
+  }
+}
+```
+
+### Retry policy configuration
+
+```typescript
+const cfg: MarcConfig = {
+  ...TESTNET,
+  retryPolicy: {
+    maxAttempts: 5,          // total attempts per endpoint (default: 3)
+    baseDelayMs: 200,        // first backoff delay (default: 200)
+    maxDelayMs: 5_000,       // backoff cap (default: 5_000)
+    factor: 2,               // exponential factor (default: 2)
+    jitter: 0.2,             // ±20% jitter (default: 0.2)
+    retryOn: (err) => err instanceof MarcRpcError && err.retryable,
+  },
+};
+```
+
+- `maxRetries` (legacy) is still accepted and maps to `retryPolicy.maxAttempts`.
+- Permanent errors are never retried regardless of `retryOn`.
+- With `rpcUrls`, the policy applies per endpoint; after exhausting attempts on
+  one endpoint the client rotates to the next.
+- `Retry-After` on a `RpcRateLimitError` overrides the computed backoff when it
+  is larger.
+
+---
+
+## Invocation metadata
+
+Write methods return their existing values by default. Pass
+`returnMetadata: true` (per call or via `MarcConfig`) to receive a
+`{ result, meta }` envelope instead, where `meta` is an `InvocationMeta`:
+
+```typescript
+const { result: jobId, meta } = await commerce.createJob(
+  clientKeypair,
+  providerAddress,
+  evaluatorAddress,
+  TESTNET.usdcToken,
+  10_000_000n,
+  "Build a landing page",
+  { returnMetadata: true },
+);
+
+// meta: InvocationMeta
+// {
+//   txHash: "abc123...",        // submitted transaction hash
+//   ledger: 1234567,            // ledger the tx was included in
+//   xdr: "AAAAAgAAA...",        // base64 transaction envelope XDR
+//   resultXdr: "AAAA...",       // base64 return value XDR
+//   feeCharged: "100",          // fee charged in stroops
+//   events: [...],              // contract events emitted by the call
+//   attempts: 1,                // submission attempts (see retry policy)
+//   endpoint: "https://...",    // RPC endpoint that served the call
+// }
+```
+
+| Field         | Type       | Description                                              |
+| ------------- | ---------- | -------------------------------------------------------- |
+| `txHash`      | `string`   | Transaction hash                                         |
+| `ledger`      | `number`   | Ledger sequence the transaction was included in          |
+| `xdr`         | `string`   | Base64-encoded signed transaction envelope               |
+| `resultXdr`   | `string`   | Base64-encoded return value XDR                          |
+| `feeCharged`  | `string`   | Fee charged in stroops (string to avoid precision loss)  |
+| `events`      | `Event[]`  | Contract events emitted by the invocation                |
+| `attempts`    | `number`   | Number of submission attempts made                       |
+| `endpoint`    | `string`   | RPC endpoint that served the call                        |
+
+- Metadata is opt-in: without `returnMetadata: true` the return type is
+  unchanged, so existing callers need no changes.
+- `simulate.*` methods always return metadata (they never submit).
+- Authorization is unchanged — metadata is only returned for transactions the
+  signer was authorized to submit.
+
+---
+
+## SEP-10 challenge validation
+
+`validateSep10Challenge` verifies a SEP-10 challenge transaction before you
+sign it, catching phishing and misconfiguration early.
+
+```typescript
+import { validateSep10Challenge } from "marc-stellar-sdk";
+
+const { valid, errors, challenge } = validateSep10Challenge(challengeXdr, {
+  serverSigningKey: serverPublicKey, // G... key that signed the challenge
+  homeDomain: "agent.example.com",   // expected home domain (ManageData)
+  networkPassphrase: TESTNET.networkPassphrase,
+  clientAccount: keypair.publicKey(), // expected subject of the challenge
+  webAuthDomain: "agent.example.com", // optional: expected web_auth_domain
+  now: Date.now(),                    // optional: clock override for tests
+});
+
+if (!valid) {
+  console.error(errors); // e.g. ["challenge expired"]
+}
+```
+
+### Checks performed
+
+| Check                | Failure code            | Description                                                        |
+| -------------------- | ----------------------- | ------------------------------------------------------------------ |
+| Transaction envelope | `INVALID_XDR`           | XDR cannot be parsed or is not a transaction envelope              |
+| Sequence number      | `INVALID_SEQUENCE`      | Sequence must be `0` for a challenge                               |
+| Time bounds          | `MISSING_TIME_BOUNDS`   | Challenge must set `minTime`/`maxTime`                             |
+| Time bounds          | `CHALLENGE_EXPIRED`     | `now` is outside `[minTime, maxTime]`                              |
+| Time bounds          | `CHALLENGE_NOT_YET_VALID` | `now` is before `minTime`                                        |
+| Network              | `NETWORK_MISMATCH`      | Transaction was built for a different network passphrase          |
+| Server signature     | `MISSING_SERVER_SIG`    | No signature from `serverSigningKey`                               |
+| Client account       | `ACCOUNT_MISMATCH`      | First operation's source account is not `clientAccount`            |
+| Home domain          | `HOME_DOMAIN_MISMATCH`  | `home_domain` ManageData value does not match `homeDomain`         |
+| Web auth domain      | `WEB_AUTH_DOMAIN_MISMATCH` | `web_auth_domain` ManageData value does not match `webAuthDomain` |
+| Operations           | `UNEXPECTED_OPERATION`  | Contains an operation other than `manageData` or `manageData` with a non-`null` value |
+
+### Authorization rules
+
+- Validation is read-only and never signs or submits anything.
+- `serverSigningKey` must be the key you trust for the home domain; the
+  challenge is rejected unless it carries a valid signature from that key.
+- The challenge must be signed by the client account before submission; the
+  validator only checks that the challenge *targets* `clientAccount`.
+- `homeDomain` and `webAuthDomain` are compared exactly (case-sensitive); pass
+  the canonical lowercase domain.
+
+---
+
 ## Contract errors
 
 Contract failures surface as `BearContractError` with a decoded `.name` and

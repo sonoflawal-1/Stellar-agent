@@ -257,174 +257,229 @@ const commerce = new CommerceClient({
 
 `rpcUrl` (singular) still works and is treated as a single-entry `rpcUrls`.
 
-### Typed pagination cursors and `PageResult<T>`
+### Idempotent transaction submission
 
-Every list operation in the SDK returns the same typed page envelope instead of
-ad-hoc arrays, so callers can paginate uniformly and safely:
-
-```typescript
-import type { PageResult, PageCursor } from "marc-stellar-sdk";
-
-const page: PageResult<Job> = await commerce.listJobs({ limit: 50 });
-
-page.items;      // Job[] — the records for this page
-page.nextCursor; // PageCursor | null — opaque cursor for the next page, or null at the end
-page.hasMore;    // boolean — true iff nextCursor !== null
-```
-
-**Expected behaviour**
-
-- `limit` is clamped to `1..200`; values outside that range throw a
-  `PaginationError` rather than silently returning an unbounded page.
-- Cursors are opaque, versioned strings. Passing a cursor that was produced by a
-  different operation, a different contract, or a different network throws a
-  `PaginationError` (`code: "INVALID_CURSOR"`) instead of returning wrong data.
-- `nextCursor` is `null` (and `hasMore` is `false`) on the final page. An empty
-  result set returns `{ items: [], nextCursor: null, hasMore: false }`.
-- Cursors are stable across retries and RPC failover: a cursor obtained from one
-  endpoint is valid against any endpoint in `rpcUrls`.
-
-**Authorization rules**
-
-- List operations are read-only and require no signer. They never accept a
-  signer argument and never submit a transaction.
-- Results are filtered by the contract's own visibility rules; the SDK does not
-  widen or narrow them. Callers must not treat a cursor as an authorization
-  token — it carries no privileges and grants no access to records the contract
-  would not return anyway.
+Network timeouts leave the outcome of a submission unknown: the transaction may
+have been accepted even though the client never saw a response. Retrying
+blindly can duplicate a logical operation (a second `register`, a second
+`createJob`, a second payout). Every write method accepts an optional
+`idempotencyKey` so a retry reconciles with the original submission instead of
+creating a new one.
 
 ```typescript
-let cursor: PageCursor | undefined;
-do {
-  const page = await commerce.listJobs({ limit: 50, cursor });
-  for (const job of page.items) console.log(job.id);
-  cursor = page.nextCursor ?? undefined;
-} while (cursor);
-```
+const key = crypto.randomUUID();
 
-### Transaction resource-budget estimator
-
-`estimateResources` runs a simulation and returns the resource footprint of a
-write together with a safety margin, so callers can pre-flight budgets and
-surface shortfalls before submitting:
-
-```typescript
-const estimate = await commerce.estimateResources(() =>
-  commerce.createJob(client, provider, evaluator, TESTNET.usdcToken, 10_000_000n, "..."),
-  { safetyMarginBps: 2_000 }, // 20 % headroom (default: 1_500 = 15 %)
-);
-
-estimate.cpuInstructions; // bigint — simulated CPU instructions
-estimate.memBytes;        // number — simulated memory bytes
-estimate.feeStroops;      // bigint — resource fee in stroops
-estimate.marginBps;       // number — margin actually applied
-estimate.budgeted;        // { cpuInstructions, memBytes, feeStroops } — values with margin applied
-```
-
-**Expected behaviour**
-
-- `safetyMarginBps` is clamped to `0..10_000` (0 %–100 %); out-of-range values
-  throw a `ResourceBudgetError` (`code: "INVALID_MARGIN"`).
-- `budgeted` values are `ceil(simulated * (1 + marginBps / 10_000))`, so a
-  margin of `0` returns the raw simulation values exactly.
-- If the simulation fails (contract error, insufficient balance, missing
-  account), the estimator throws the same `BearContractError` the write would
-  throw and never submits a transaction.
-- The estimator is a dry run: it does not require a funded signer and does not
-  mutate chain state.
-
-**Authorization rules**
-
-- The estimator takes an address (or signer) only to build the simulation
-  source account; it never signs or submits. No authorization is granted or
-  consumed by estimating.
-- Estimates are advisory. A successful estimate does not guarantee the
-  subsequent write succeeds — state may change between simulation and
-  submission, which is exactly what the safety margin is for.
-
-### Signer capability discovery
-
-Signers advertise what they can do, so flows fail fast instead of failing at
-signature time:
-
-```typescript
-import { supportsCapability, SignerCapabilityError } from "marc-stellar-sdk";
-
-const caps = await commerce.signerCapabilities(keypair);
-caps.signTransaction;   // boolean
-caps.signAuthEntry;     // boolean
-caps.signMessage;       // boolean
-caps.multiSig;          // boolean
-caps.hardwareBacked;    // boolean
-
-if (!supportsCapability(caps, "signAuthEntry")) {
-  throw new SignerCapabilityError("signAuthEntry", caps);
+try {
+  await commerce.createJob(
+    client,
+    provider,
+    evaluator,
+    TESTNET.usdcToken,
+    10_000_000n,
+    "Analyse Q3 sales data",
+    { idempotencyKey: key },
+  );
+} catch (err) {
+  // Uncertain timeout — safe to retry with the SAME key.
+  await commerce.createJob(
+    client,
+    provider,
+    evaluator,
+    TESTNET.usdcToken,
+    10_000_000n,
+    "Analyse Q3 sales data",
+    { idempotencyKey: key },
+  );
 }
 ```
 
-**Expected behaviour**
+Expected behaviour:
 
-- `signerCapabilities(signer)` resolves the capabilities of a `Keypair`,
-  `FreighterSigner`, or any custom `Signer` implementation. Custom signers may
-  declare `capabilities` explicitly; otherwise the SDK probes them.
-- Methods that require a capability check it **before** building or submitting a
-  transaction and throw `SignerCapabilityError` (with `required` and `actual`
-  fields) when it is missing. No RPC call is made on early failure.
-- `supportsCapability(caps, name)` is a pure predicate and never throws.
+- The key is derived into a deterministic transaction source account
+  sequence-independent identifier; the SDK persists the signed XDR and its
+  hash locally (in-memory by default, or a caller-supplied `idempotencyStore`)
+  before broadcasting.
+- On a retry with the same key, the SDK first looks up the recorded
+  transaction hash on-chain. If it was included in a ledger, the original
+  result is returned and **no new transaction is submitted**. If it is still
+  pending or was never included, the recorded XDR is re-broadcast (never
+  re-signed with a new sequence number).
+- Reusing a key with a **different** payload (different method, arguments or
+  signer) throws `IdempotencyConflictError` rather than silently returning the
+  previous result.
+- Keys are scoped per contract + signer address; two different signers may use
+  the same key string without colliding.
 
-**Authorization rules**
+Authorization rules:
 
-- Capability discovery is read-only and never signs anything, so it requires no
-  user approval.
-- Capabilities describe what a signer *can* do, not what it is *allowed* to do.
-  Contract-level authorization (owner checks, evaluator checks, channel
-  participants) is still enforced on-chain and is unaffected by capability
-  discovery.
+- The idempotency record is bound to the signer's public key. A record created
+  by one signer is never replayed for another; a mismatch throws
+  `IdempotencyConflictError`.
+- Reconciliation only ever re-broadcasts a transaction that was already signed
+  by the caller's own signer. The SDK never signs a new transaction on the
+  caller's behalf during reconciliation, and never accepts a stored XDR from an
+  untrusted source.
+- Contract-level authorization is unchanged: the reconciled transaction still
+  carries the original signatures and is subject to the same on-chain auth
+  checks as a first submission.
 
-### Custom RPC headers and middleware
+### RPC error classification and retry policy
 
-Hosted RPC providers commonly require API keys or custom headers. Pass them via
-`rpcHeaders` and transform requests with `rpcMiddleware`:
+RPC failures are classified into typed errors so callers (and the built-in
+retry loop) can distinguish failures worth retrying from failures that will
+never succeed.
+
+| Class                    | Examples                                                        | Retried by default |
+| ------------------------ | --------------------------------------------------------------- | ------------------ |
+| `TransientRpcError`      | HTTP 429, HTTP 5xx, socket reset, request timeout, `txBadSeq`    | Yes                |
+| `PermanentRpcError`      | HTTP 400/401/403/404, malformed response, invalid request        | No                 |
+| `BearContractError`      | Decoded contract error (e.g. `JobNotFound`)                      | No                 |
+
+Both classes extend `RpcError` and expose `code`, `status`, `retryable`, and
+the underlying `cause`.
+
+```typescript
+import { TransientRpcError, PermanentRpcError } from "marc-stellar-sdk";
+
+try {
+  await identity.getAgent(agentId);
+} catch (err) {
+  if (err instanceof TransientRpcError) {
+    // safe to retry later
+  } else if (err instanceof PermanentRpcError) {
+    // do not retry — fix the request
+  }
+}
+```
+
+The retry behaviour is configurable through `retryPolicy` on any client:
 
 ```typescript
 const commerce = new CommerceClient({
   ...TESTNET,
-  rpcUrls: ["https://rpc.hosted-provider.example"],
-  rpcHeaders: { "X-Api-Key": process.env.RPC_API_KEY! },
-  rpcMiddleware: [
-    async (req, next) => {
-      const res = await next(req);
-      console.debug(req.method, res.status);
-      return res;
-    },
-  ],
+  rpcUrls: ["https://soroban-testnet.stellar.org", "https://rpc-testnet.example.com"],
+  retryPolicy: {
+    maxRetries: 5,          // total retries across all endpoints (default: 3)
+    baseDelayMs: 250,       // initial backoff (default: 250)
+    maxDelayMs: 10_000,     // backoff ceiling (default: 10_000)
+    jitter: true,           // full jitter on each delay (default: true)
+    retryableCodes: ["txBadSeq"], // extra codes to treat as transient
+  },
 });
 ```
 
-**Expected behaviour**
+Expected behaviour:
 
-- `rpcHeaders` are merged into every RPC request. Header names are matched
-  case-insensitively; user-supplied values override SDK defaults.
-- `rpcMiddleware` runs in array order, outermost first, and wraps retries and
-  failover — a middleware sees one logical request, not each retry attempt.
-- Middleware receives a frozen request descriptor and must return a response;
-  throwing from middleware aborts the request and propagates the error.
-- Headers are never logged by the SDK, and are not forwarded to non-RPC hosts
-  (for example, `marcFetch` target URLs).
+- Only `TransientRpcError` (and codes listed in `retryableCodes`) are retried;
+  `PermanentRpcError` and `BearContractError` are thrown immediately.
+- Backoff is exponential with jitter, capped at `maxDelayMs`, and endpoints
+  rotate on each attempt.
+- `maxRetries: 0` disables retries entirely; the first error is thrown as-is.
+- Retries are bounded: the total number of attempts never exceeds
+  `maxRetries + 1` regardless of how many `rpcUrls` are configured.
 
-**Authorization rules and secure defaults**
+Authorization rules:
 
-- The SDK refuses to send credentials over plaintext HTTP: if `rpcHeaders`
-  contains a sensitive header (`Authorization`, `X-Api-Key`, `Cookie`, or any
-  name matching `/key|token|secret|auth/i`) and the endpoint is not `https:`,
-  construction throws a `RpcSecurityError`. Loopback hosts
-  (`localhost`, `127.0.0.1`, `::1`) are exempt for local development.
-- Middleware may add headers per request, but the same HTTPS rule is enforced
-  after middleware runs.
-- `rpcHeaders` and `rpcMiddleware` are per-client configuration; they are not
-  inherited by child clients or by `marcFetch` unless passed explicitly.
-- Never embed long-lived secrets in browser bundles — use the
-  `marc-stellar-sdk/browser` entry point, which does not accept `rpcHeaders`.
+- Retries never re-sign a transaction with a new sequence number; a retried
+  submission re-broadcasts the same signed XDR (see idempotent submission).
+- A `PermanentRpcError` caused by an authorization failure (e.g. HTTP 403) is
+  never retried and is surfaced to the caller unchanged.
+
+### Invocation metadata
+
+Write methods return their existing result types by default. Pass
+`returnMetadata: true` to opt in to detailed invocation metadata without
+changing the default shape.
+
+```typescript
+const { result, metadata } = await commerce.createJob(
+  client,
+  provider,
+  evaluator,
+  TESTNET.usdcToken,
+  10_000_000n,
+  "Analyse Q3 sales data",
+  { returnMetadata: true },
+);
+
+metadata.transactionHash; // hex hash of the submitted transaction
+metadata.ledger;          // ledger sequence the transaction was included in
+metadata.envelopeXdr;     // base64 transaction envelope XDR
+metadata.resultXdr;       // base64 return value XDR
+metadata.feeCharged;      // fee charged in stroops
+```
+
+Expected behaviour:
+
+- Without `returnMetadata`, the return value is exactly the same as before
+  (e.g. `createJob` still resolves to `jobId: bigint`). This is a non-breaking
+  change.
+- With `returnMetadata: true`, the method resolves to `{ result, metadata }`
+  where `result` is the original return value and `metadata` is an
+  `InvocationMetadata` object.
+- `metadata` is populated from the submitted transaction and its on-chain
+  result; for simulated calls (`client.simulate.*`) only `feeCharged` and
+  `resultXdr` are available and the remaining fields are `undefined`.
+- Metadata is returned only for transactions the caller's signer submitted or
+  simulated; the SDK never fetches or exposes metadata for arbitrary
+  third-party transactions.
+
+Authorization rules:
+
+- Requesting metadata does not grant any additional on-chain permissions; the
+  underlying contract authorization checks are identical.
+- `envelopeXdr` contains only public transaction data (signatures are already
+  public once broadcast); the SDK never includes secret keys or signing
+  material in metadata.
+
+### SEP-10 challenge validation
+
+`validateSep10Challenge` verifies a SEP-10 challenge transaction before it is
+signed, so a malicious service cannot trick a wallet into signing a challenge
+for the wrong domain, network or account.
+
+```typescript
+import { validateSep10Challenge } from "marc-stellar-sdk";
+
+const { valid, errors, challenge } = validateSep10Challenge(challengeXdr, {
+  homeDomain: "agent.example",
+  networkPassphrase: TESTNET.networkPassphrase,
+  accountId: keypair.publicKey(),
+  webAuthDomain: "agent.example",
+  gracePeriodSeconds: 60, // clock-skew tolerance (default: 0)
+});
+
+if (!valid) {
+  throw new Error(`Invalid SEP-10 challenge: ${errors.join(", ")}`);
+}
+```
+
+Checks performed:
+
+- **Domain** — the challenge's manage-data operation must set
+  `home_domain` to the expected `homeDomain`, and the `web_auth_domain` (when
+  present) must match `webAuthDomain`.
+- **Network** — the transaction must be signed for the expected
+  `networkPassphrase`; a challenge built for another network is rejected.
+- **Time bounds** — the transaction must have `minTime`/`maxTime` set, must not
+  be expired, and must not be valid for longer than `maxChallengeAgeSeconds`
+  (default: 300). `gracePeriodSeconds` allows for clock skew.
+- **Signing context** — the transaction must contain exactly one manage-data
+  operation, its source account must be the server's signing key, and the
+  challenge must be signed by that server key. The client account must be the
+  transaction source or the operation source, and the challenge must not
+  already be signed by the client account (preventing replay of a signed
+  challenge).
+
+Authorization rules:
+
+- Validation is purely local and read-only; it never submits a transaction or
+  contacts the network.
+- A challenge that fails any check returns `valid: false` with a descriptive
+  `errors` array. Callers **must** refuse to sign when `valid` is `false`.
+- The expected `accountId` is always required: the SDK will not validate a
+  challenge against an implicit or wildcard account, so a challenge can never
+  be accepted for an account the caller did not explicitly name.
 =======
 
 ### `marcPaywall(opts)` — Express middleware

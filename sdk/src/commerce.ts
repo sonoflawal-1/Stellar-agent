@@ -58,6 +58,63 @@ export interface WatchJobOptions {
   pollIntervalMs?: number;
 }
 
+/**
+ * Detailed metadata about a submitted invocation (#1114).
+ *
+ * Returned only when a write method is called with `returnMetadata: true`.
+ */
+export interface InvocationMetadata {
+  /** The transaction hash of the confirmed invocation. */
+  transactionHash: string;
+  /** The ledger sequence in which the transaction was included, when known. */
+  ledger?: number;
+  /** The base64-encoded XDR envelope of the submitted transaction, when known. */
+  transactionXdr?: string;
+}
+
+/**
+ * Opt-in result wrapper returned by write methods when `returnMetadata: true`.
+ *
+ * The `result` field matches the method's default return value; `metadata`
+ * carries the transaction hash, ledger and XDR details (#1114).
+ */
+export interface InvocationResult<T> {
+  result: T;
+  metadata: InvocationMetadata;
+}
+
+/** Options accepted by write methods that support opt-in invocation metadata. */
+export interface InvocationOptions {
+  /**
+   * When `true`, the method resolves to `{ result, metadata }` instead of the
+   * bare result. Defaults to `false`, preserving existing return types.
+   */
+  returnMetadata?: boolean;
+}
+
+/**
+ * Options accepted by {@link CommerceClient.submitIdempotent} (#1112).
+ */
+export interface IdempotentSubmitOptions extends InvocationOptions {
+  /** Polling timeout in milliseconds. Defaults to the client configuration. */
+  timeoutMs?: number;
+  /** Polling interval in milliseconds. Defaults to 1000. */
+  pollIntervalMs?: number;
+}
+
+/**
+ * Result of an idempotent submission (#1112).
+ *
+ * `deduplicated` is `true` when the same signed XDR had already been submitted
+ * by this client instance and the original hash was returned without
+ * resubmitting.
+ */
+export interface IdempotentSubmitResult {
+  transactionHash: string;
+  deduplicated: boolean;
+  metadata?: InvocationMetadata;
+}
+
 /** A single parsed job event yielded by {@link CommerceClient.watchJob}. */
 export interface JobEvent {
   /** The job ID the event relates to. */
@@ -384,6 +441,8 @@ export const addrFromScVal = (v: xdr.ScVal): string => Address.fromScVal(v).toSt
  */
 export class CommerceClient extends BaseClient {
   private contract: Contract;
+  /** Cache of signed XDR → confirmed transaction hash for idempotent submission (#1112). */
+  private readonly submittedXdrCache = new Map<string, string>();
 
   constructor(cfg: MarcConfig) {
     super(cfg);
@@ -425,7 +484,25 @@ export class CommerceClient extends BaseClient {
     budget: bigint,
     description: string,
     options: CreateJobOptions = {},
-  ): Promise<bigint> {
+  ): Promise<bigint>;
+  async createJob(
+    client: Signer | Keypair,
+    provider: string,
+    evaluator: string,
+    token: string,
+    budget: bigint,
+    description: string,
+    options: CreateJobOptions & { returnMetadata: true },
+  ): Promise<InvocationResult<bigint>>;
+  async createJob(
+    client: Signer | Keypair,
+    provider: string,
+    evaluator: string,
+    token: string,
+    budget: bigint,
+    description: string,
+    options: CreateJobOptions & InvocationOptions = {},
+  ): Promise<bigint | InvocationResult<bigint>> {
     if (budget <= 0n) throw new Error("budget must be greater than 0");
     if (budget > MAX_I128) throw new Error("budget exceeds i128 max");
 
@@ -441,13 +518,18 @@ export class CommerceClient extends BaseClient {
       nativeToScVal(options.slaDeadline ?? 0n, { type: "u64" }),
       nativeToScVal(options.penaltyBpsPerHour ?? 0, { type: "u32" }),
     );
-    return await this.invoke(
-      signer,
-      op,
-      (v) => BigInt(scValToNative(v) as string),
-      "commerce",
-      { memo: options.memo },
-    );
+    const decode = (v: xdr.ScVal) => BigInt(scValToNative(v) as string);
+    if (options.returnMetadata) {
+      const { result, metadata } = await this.invokeWithMetadata(
+        signer,
+        op,
+        decode,
+        "commerce",
+        { memo: options.memo },
+      );
+      return { result, metadata };
+    }
+    return await this.invoke(signer, op, decode, "commerce", { memo: options.memo });
   }
 
   /**
@@ -871,7 +953,21 @@ export class CommerceClient extends BaseClient {
     jobId: bigint,
     deliverable: string,
     deliverableHash?: Uint8Array,
-  ): Promise<void> {
+  ): Promise<void>;
+  async submit(
+    provider: Signer | Keypair,
+    jobId: bigint,
+    deliverable: string,
+    deliverableHash: Uint8Array | undefined,
+    options: { returnMetadata: true },
+  ): Promise<InvocationResult<void>>;
+  async submit(
+    provider: Signer | Keypair,
+    jobId: bigint,
+    deliverable: string,
+    deliverableHash?: Uint8Array,
+    options: InvocationOptions = {},
+  ): Promise<void | InvocationResult<void>> {
     const signer = toSigner(provider);
     const hash = deliverableHash ?? (await computeDeliverableHash(deliverable));
     const op = this.contract.call(
@@ -881,6 +977,15 @@ export class CommerceClient extends BaseClient {
       nativeToScVal(deliverable, { type: "string" }),
       sha256ToScVal(hash),
     );
+    if (options.returnMetadata) {
+      const { result, metadata } = await this.invokeWithMetadata(
+        signer,
+        op,
+        () => undefined,
+        "commerce",
+      );
+      return { result, metadata };
+    }
     await this.invoke(signer, op, () => undefined, "commerce");
   }
 
@@ -912,7 +1017,19 @@ export class CommerceClient extends BaseClient {
     evaluator: Signer | Keypair,
     jobId: bigint,
     expectedHash?: Uint8Array,
-  ): Promise<void> {
+  ): Promise<void>;
+  async complete(
+    evaluator: Signer | Keypair,
+    jobId: bigint,
+    expectedHash: Uint8Array | undefined,
+    options: { returnMetadata: true },
+  ): Promise<InvocationResult<void>>;
+  async complete(
+    evaluator: Signer | Keypair,
+    jobId: bigint,
+    expectedHash?: Uint8Array,
+    options: InvocationOptions = {},
+  ): Promise<void | InvocationResult<void>> {
     const signer = toSigner(evaluator);
     const args: xdr.ScVal[] = [
       new Address(signerPublicKey(signer)).toScVal(),
@@ -922,6 +1039,15 @@ export class CommerceClient extends BaseClient {
       args.push(sha256ToScVal(expectedHash));
     }
     const op = this.contract.call("complete", ...args);
+    if (options.returnMetadata) {
+      const { result, metadata } = await this.invokeWithMetadata(
+        signer,
+        op,
+        () => undefined,
+        "commerce",
+      );
+      return { result, metadata };
+    }
     await this.invoke(signer, op, () => undefined, "commerce");
   }
 
@@ -943,13 +1069,32 @@ export class CommerceClient extends BaseClient {
    * await commerce.cancel(clientKeypair, jobId);
    * ```
    */
-  async cancel(client: Signer | Keypair, jobId: bigint): Promise<void> {
+  async cancel(client: Signer | Keypair, jobId: bigint): Promise<void>;
+  async cancel(
+    client: Signer | Keypair,
+    jobId: bigint,
+    options: { returnMetadata: true },
+  ): Promise<InvocationResult<void>>;
+  async cancel(
+    client: Signer | Keypair,
+    jobId: bigint,
+    options: InvocationOptions = {},
+  ): Promise<void | InvocationResult<void>> {
     const signer = toSigner(client);
     const op = this.contract.call(
       "cancel",
       new Address(signerPublicKey(signer)).toScVal(),
       nativeToScVal(jobId, { type: "u64" }),
     );
+    if (options.returnMetadata) {
+      const { result, metadata } = await this.invokeWithMetadata(
+        signer,
+        op,
+        () => undefined,
+        "commerce",
+      );
+      return { result, metadata };
+    }
     await this.invoke(signer, op, () => undefined, "commerce");
   }
 
@@ -1472,7 +1617,50 @@ export class CommerceClient extends BaseClient {
    * @returns The transaction hash once confirmed on-chain.
    * @throws {Error} If the transaction is rejected or times out.
    */
-  async submitSignedXdr(signedXdr: string): Promise<string> {
+  async submitSignedXdr(signedXdr: string): Promise<string>;
+  async submitSignedXdr(
+    signedXdr: string,
+    options: { returnMetadata: true },
+  ): Promise<InvocationResult<string>>;
+  async submitSignedXdr(
+    signedXdr: string,
+    options: InvocationOptions = {},
+  ): Promise<string | InvocationResult<string>> {
+    const outcome = await this.submitSignedXdrIdempotent(signedXdr, options);
+    if (options.returnMetadata) {
+      return {
+        result: outcome.transactionHash,
+        metadata: outcome.metadata ?? { transactionHash: outcome.transactionHash },
+      };
+    }
+    return outcome.transactionHash;
+  }
+
+  /**
+   * Idempotent submission of a pre-signed XDR transaction (#1112).
+   *
+   * Repeated calls with the same signed XDR return the original transaction
+   * hash without resubmitting, so callers can safely retry after an uncertain
+   * submission timeout without duplicating the logical operation.
+   *
+   * @param signedXdr - Base64-encoded signed transaction XDR.
+   * @param options - Optional polling timeout/interval and metadata flag.
+   * @returns The confirmed transaction hash plus a `deduplicated` flag.
+   * @throws {Error} If the transaction is rejected or times out.
+   */
+  async submitSignedXdrIdempotent(
+    signedXdr: string,
+    options: IdempotentSubmitOptions = {},
+  ): Promise<IdempotentSubmitResult> {
+    const cached = this.submittedXdrCache.get(signedXdr);
+    if (cached !== undefined) {
+      return {
+        transactionHash: cached,
+        deduplicated: true,
+        metadata: options.returnMetadata ? { transactionHash: cached } : undefined,
+      };
+    }
+
     const signedTx = TransactionBuilder.fromXDR(signedXdr, this.cfg.networkPassphrase);
     const sent = await this.rpcCall((s) => s.sendTransaction(signedTx));
 
@@ -1481,20 +1669,36 @@ export class CommerceClient extends BaseClient {
     }
 
     const startTime = Date.now();
-    const timeoutMs = this.cfg.pollTimeoutMs ?? 60_000;
+    const timeoutMs = options.timeoutMs ?? this.cfg.pollTimeoutMs ?? 60_000;
+    const pollIntervalMs = options.pollIntervalMs ?? 1000;
     let getResp = await this.rpcCall((s) => s.getTransaction(sent.hash));
     while (getResp.status === "NOT_FOUND") {
       if (Date.now() - startTime >= timeoutMs) {
         throw new Error(`submitSignedXdr: timed out polling for tx ${sent.hash}`);
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
       getResp = await this.rpcCall((s) => s.getTransaction(sent.hash));
     }
     if (getResp.status !== "SUCCESS") {
       throw new Error(`submitSignedXdr: tx failed with status ${getResp.status}`);
     }
+
+    this.submittedXdrCache.set(signedXdr, sent.hash);
     this.cfg.onTx?.(sent.hash, "submitSignedXdr");
-    return sent.hash;
+
+    const metadata: InvocationMetadata | undefined = options.returnMetadata
+      ? {
+          transactionHash: sent.hash,
+          ledger: (getResp as { ledger?: number }).ledger,
+          transactionXdr: signedXdr,
+        }
+      : undefined;
+
+    return {
+      transactionHash: sent.hash,
+      deduplicated: false,
+      metadata,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -2152,6 +2356,44 @@ export class CommerceClient extends BaseClient {
       return this.runSimulation(op, () => undefined);
     },
   };
+
+  /**
+   * Invoke a contract operation and capture invocation metadata (#1114).
+   *
+   * Mirrors {@link invoke} but additionally returns the transaction hash,
+   * ledger and XDR envelope of the confirmed transaction.
+   */
+  private async invokeWithMetadata<T>(
+    signer: Signer,
+    op: xdr.Operation,
+    decode: (value: xdr.ScVal) => T,
+    label: string,
+    opts: { memo?: string } = {},
+  ): Promise<{ result: T; metadata: InvocationMetadata }> {
+    const captured: { hash?: string; ledger?: number; xdr?: string } = {};
+    const originalOnTx = this.cfg.onTx;
+    const result = await this.invoke(
+      signer,
+      op,
+      decode,
+      label,
+      opts,
+      (hash, ledger, xdrEnvelope) => {
+        captured.hash = hash;
+        captured.ledger = ledger;
+        captured.xdr = xdrEnvelope;
+        originalOnTx?.(hash, label);
+      },
+    );
+    return {
+      result,
+      metadata: {
+        transactionHash: captured.hash ?? "",
+        ledger: captured.ledger,
+        transactionXdr: captured.xdr,
+      },
+    };
+  }
 
   /**
    * Shared core for {@link simulate}: runs a simulation-only dry run of `op`
