@@ -147,3 +147,11 @@ export type { JobRequest, BatchJobsCreatedEvent } from './commerce.js';
 
 // #979 — webhook subscription management: timing-safe HMAC-SHA256 signature verification
 export { verifyWebhookSignature } from "./webhookSignature.js";
+export {
+  discoverFacilitatorCapabilities,
+  namespaceEvent,
+  redactSecrets,
+  verifyPaymentReceipt,
+  type FacilitatorCapabilities,
+  type FacilitatorCapability,
+} from "./paymentCapabilities.js";
