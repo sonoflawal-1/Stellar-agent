@@ -798,3 +798,229 @@ export interface BudgetOptions {
   /** Optional hook invoked just before a `BudgetExceeded` error is thrown. */
   onBudgetExceeded?: (info: BudgetExceededInfo) => void;
 }
+
+// ---------------------------------------------------------------------------
+// #1108 — Standardized typed pagination cursors
+// ---------------------------------------------------------------------------
+
+/**
+ * An opaque pagination cursor returned by list operations (#1108).
+ *
+ * Cursors are opaque to callers: treat them as an uninterpreted token and
+ * pass them back verbatim via {@link PaginationOptions.cursor}. The encoding
+ * is an implementation detail and may change between SDK versions.
+ *
+ * ### Expected behaviour
+ * - A cursor returned by one list operation is only valid for that same
+ *   operation and filter set; reusing it elsewhere is rejected.
+ * - Cursors are single-use snapshots: they identify a position in the result
+ *   set, not an offset, so concurrent inserts do not cause skipped or
+ *   duplicated items.
+ * - Malformed, truncated, or expired cursors are rejected with an error
+ *   before any RPC call is made (see {@link assertValidCursor}).
+ *
+ * ### Authorization rules
+ * - Public read endpoints (e.g. `listAgents`) accept cursors from any caller.
+ * - Authenticated list endpoints (e.g. a caller's own jobs) require the same
+ *   credentials as the initial page; a cursor never grants access to items
+ *   the caller could not otherwise read.
+ */
+export type Cursor = string;
+
+/**
+ * Validate a {@link Cursor} before sending it to the network (#1108).
+ *
+ * @param cursor - The cursor to validate, or `undefined`/`null` for the first page.
+ * @throws {Error} If the cursor is not a non-empty, well-formed opaque token.
+ */
+export function assertValidCursor(cursor: Cursor | null | undefined): void {
+  if (cursor === null || cursor === undefined) return;
+  if (typeof cursor !== "string" || cursor.length === 0) {
+    throw new Error("invalid pagination cursor: cursor must be a non-empty string");
+  }
+  if (cursor.length > 512 || !/^[A-Za-z0-9_\-.:=+/]+$/.test(cursor)) {
+    throw new Error("invalid pagination cursor: malformed or oversized cursor");
+  }
+}
+
+/**
+ * Options accepted by every paginated list operation (#1108).
+ */
+export interface PaginationOptions {
+  /**
+   * Cursor from a previous page's {@link PageResult.nextCursor}.
+   * Omit (or pass `null`) to request the first page.
+   */
+  cursor?: Cursor | null;
+  /**
+   * Maximum number of items to return in this page. Must be a positive
+   * integer; implementations clamp values above their server-side maximum.
+   */
+  limit?: number;
+}
+
+/**
+ * A single page of results returned by a paginated list operation (#1108).
+ *
+ * ### Expected behaviour
+ * - `items` may be empty even when `hasMore` is `true` (e.g. a page of
+ *   filtered-out records); callers should continue while `hasMore` is true.
+ * - On the last page, `nextCursor` is `null` and `hasMore` is `false`.
+ * - `hasMore` is always consistent with `nextCursor !== null`.
+ *
+ * ### Authorization rules
+ * - Items are filtered by the caller's authorization scope before paging;
+ *   `hasMore` never leaks the existence of items the caller cannot read.
+ */
+export interface PageResult<T> {
+  /** The items in this page, in the operation's defined order. */
+  items: T[];
+  /** Cursor for the next page, or `null` when this is the last page. */
+  nextCursor: Cursor | null;
+  /** `true` if more pages are available; `false` on the last page. */
+  hasMore: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// #1109 — Transaction resource-budget estimator
+// ---------------------------------------------------------------------------
+
+/**
+ * Estimated resource consumption for a simulated transaction (#1109).
+ *
+ * Values are derived from Soroban simulation and inflated by the configured
+ * safety margin so callers can budget fees and detect transactions that
+ * would exceed network limits before submitting.
+ */
+export interface ResourceBudget {
+  /** Estimated CPU instructions. */
+  cpuInstructions: bigint;
+  /** Estimated memory in bytes. */
+  memoryBytes: bigint;
+  /** Estimated minimum resource fee in stroops. */
+  minResourceFee: bigint;
+  /** Estimated total fee (inclusion + resource) in stroops. */
+  totalFee: bigint;
+  /** Safety margin applied, as a fraction (e.g. `0.2` for +20%). */
+  safetyMargin: number;
+  /** `true` if the estimate exceeds the network's per-transaction limits. */
+  exceedsLimits: boolean;
+}
+
+/**
+ * Options for the resource-budget estimator (#1109).
+ *
+ * ### Expected behaviour
+ * - `safetyMargin` is clamped to `[0, 1]`; values outside the bounds throw.
+ * - A margin of `0` returns raw simulation values (useful for tests).
+ * - Estimation never submits a transaction; it only simulates.
+ *
+ * ### Authorization rules
+ * - Simulation is read-only and requires no signing authority; however the
+ *   simulated source account must exist and be authorized for any
+ *   auth-required contract calls, otherwise estimation fails early.
+ */
+export interface ResourceBudgetOptions {
+  /** Fractional safety margin applied to estimates. Defaults to `0.2`. Must be within `[0, 1]`. */
+  safetyMargin?: number;
+  /** Optional hard cap on total fee in stroops; estimates above it set `exceedsLimits`. */
+  maxFee?: bigint;
+}
+
+// ---------------------------------------------------------------------------
+// #1110 — Signer capability discovery
+// ---------------------------------------------------------------------------
+
+/**
+ * Signing features a signer may or may not support (#1110).
+ *
+ * Used to fail early when a flow requires a feature the configured signer
+ * cannot provide, instead of failing mid-transaction.
+ */
+export type SigningFeature =
+  | "ed25519"
+  | "webauthn"
+  | "delegate"
+  | "feeBump"
+  | "multiSig"
+  | "hardware";
+
+/**
+ * Capabilities advertised by a signer implementation (#1110).
+ *
+ * ### Expected behaviour
+ * - `features` lists every {@link SigningFeature} the signer supports.
+ * - `canSign` is `false` for read-only or watch-only signers.
+ * - Flows requiring an unsupported feature throw before building a
+ *   transaction.
+ *
+ * ### Authorization rules
+ * - Capability discovery is local and never exposes private key material.
+ * - A signer must not claim a feature it cannot actually perform; the SDK
+ *   treats advertised capabilities as authoritative for early failure.
+ */
+export interface SignerCapabilities {
+  /** Human-readable signer kind (e.g. `"keypair"`, `"passkey"`, `"hardware"`). */
+  kind: string;
+  /** Features this signer supports. */
+  features: SigningFeature[];
+  /** `true` if the signer can produce signatures. */
+  canSign: boolean;
+  /** Optional Stellar address this signer signs for, when known. */
+  address?: Address;
+}
+
+// ---------------------------------------------------------------------------
+// #1111 — Custom RPC headers and middleware
+// ---------------------------------------------------------------------------
+
+/**
+ * A map of custom HTTP headers to attach to Soroban RPC requests (#1111).
+ *
+ * Header names are matched case-insensitively. Sensitive headers are
+ * rejected unless {@link MarcConfig.allowSensitiveHeaderOverride} is `true`.
+ */
+export type RpcHeaderMap = Record<string, string>;
+
+/**
+ * Context passed to RPC request middleware before the request is sent (#1111).
+ */
+export interface RpcRequestContext {
+  /** The RPC endpoint URL the request will be sent to. */
+  url: string;
+  /** The JSON-RPC method name (e.g. `"simulateTransaction"`). */
+  method: string;
+  /** Mutable header map for this request. */
+  headers: RpcHeaderMap;
+  /** The JSON-RPC request body. */
+  body: unknown;
+}
+
+/**
+ * Context passed to RPC response middleware after a response is received (#1111).
+ */
+export interface RpcResponseContext {
+  /** The RPC endpoint URL that produced the response. */
+  url: string;
+  /** The JSON-RPC method name that was called. */
+  method: string;
+  /** HTTP status code of the response. */
+  status: number;
+  /** Parsed response body, when available. */
+  body: unknown;
+}
+
+/**
+ * Middleware invoked around every Soroban RPC call (#1111).
+ *
+ * `onRequest` runs before the request is sent (in registration order);
+ * `onResponse` runs after a response is received (in reverse order).
+ * Middleware may add headers or observe responses, but must not redirect
+ * requests to hosts outside the configured RPC endpoints.
+ */
+export interface RpcMiddleware {
+  /** Called before the request is sent. May mutate `ctx.headers`. */
+  onRequest?: (ctx: RpcRequestContext) => void | Promise<void>;
+  /** Called after a response is received. */
+  onResponse?: (ctx: RpcResponseContext) => void | Promise<void>;
+}

@@ -18,6 +18,12 @@ export interface WalletSigner {
   readonly publicKey: string;
 
   /**
+   * Optional capability descriptor. When omitted, callers must treat the
+   * signer conservatively (see `getSignerCapabilities`).
+   */
+  readonly capabilities?: SignerCapabilities;
+
+  /**
    * Sign a prepared (simulated) transaction XDR and return the signed XDR
    * as a base64 string.
    *
@@ -25,6 +31,67 @@ export interface WalletSigner {
    * `signTransaction(xdr, { networkPassphrase })` API.
    */
   signTransaction(xdr: string, opts: { networkPassphrase: string }): Promise<string>;
+}
+
+/**
+ * Describes what a signer is able to do, so flows can fail fast when a
+ * required signing feature is unsupported.
+ *
+ * Capability descriptors are *public metadata only*: they must never contain
+ * secret material (seeds, private keys, KMS/Vault credentials, tokens, or
+ * request metadata). Authorization for a capability check is purely local —
+ * no network call and no secret access is performed by
+ * `getSignerCapabilities` / `assertSignerCapabilities`.
+ */
+export interface SignerCapabilities {
+  /** Signing algorithms the signer can produce (e.g. `"ed25519"`). */
+  readonly algorithms: readonly string[];
+  /** Whether the private key is held in hardware / an HSM / a remote KMS. */
+  readonly hardwareBacked: boolean;
+  /** Whether the signer can attach signatures for multiple accounts. */
+  readonly multiSig: boolean;
+  /** Whether the signer can sign arbitrary digests (not just transactions). */
+  readonly arbitraryDigest: boolean;
+  /** Whether the signer can sign without user interaction (unattended flows). */
+  readonly unattended: boolean;
+  /** Human-readable signer kind, e.g. `"keypair"`, `"aws-kms"`, `"vault"`. */
+  readonly kind: string;
+}
+
+/**
+ * A set of signing features a flow requires. Every listed field must be
+ * satisfied by the signer's capabilities.
+ */
+export interface RequiredSignerCapabilities {
+  /** Required signing algorithm(s); the signer must support all of them. */
+  algorithms?: readonly string[];
+  /** Require hardware-backed key storage. */
+  hardwareBacked?: boolean;
+  /** Require multi-signature support. */
+  multiSig?: boolean;
+  /** Require arbitrary-digest signing. */
+  arbitraryDigest?: boolean;
+  /** Require unattended (no user prompt) signing. */
+  unattended?: boolean;
+}
+
+/**
+ * Thrown by `assertSignerCapabilities` when a signer does not satisfy the
+ * capabilities a flow requires. The message lists the missing features and
+ * never includes secret material.
+ */
+export class SignerCapabilityError extends Error {
+  readonly missing: readonly string[];
+  readonly signerKind: string;
+
+  constructor(missing: readonly string[], signerKind: string) {
+    super(
+      `Signer (${signerKind}) is missing required capabilities: ${missing.join(", ")}`,
+    );
+    this.name = "SignerCapabilityError";
+    this.missing = missing;
+    this.signerKind = signerKind;
+  }
 }
 
 /**
@@ -58,6 +125,15 @@ export type Signer = Keypair | WalletSigner | RemoteSigner;
  * `toSigner`; also handy for callers that want a single stable object type.
  */
 export class KeypairSigner implements WalletSigner {
+  readonly capabilities: SignerCapabilities = {
+    algorithms: ["ed25519"],
+    hardwareBacked: false,
+    multiSig: false,
+    arbitraryDigest: false,
+    unattended: true,
+    kind: "keypair",
+  };
+
   constructor(private readonly kp: Keypair) {}
 
   get publicKey(): string {
@@ -177,6 +253,14 @@ export interface AwsKmsSignerOptions {
  */
 export class AwsKmsSigner implements RemoteSigner {
   readonly publicKey: string;
+  readonly capabilities: SignerCapabilities = {
+    algorithms: ["ed25519"],
+    hardwareBacked: true,
+    multiSig: false,
+    arbitraryDigest: true,
+    unattended: true,
+    kind: "aws-kms",
+  };
   private readonly client: AwsKmsClientLike;
   private readonly keyId: string;
   private readonly SignCommand: AwsKmsSignCommandLike;
@@ -261,6 +345,14 @@ export interface VaultSignerOptions {
  */
 export class VaultSigner implements RemoteSigner {
   readonly publicKey: string;
+  readonly capabilities: SignerCapabilities = {
+    algorithms: ["ed25519"],
+    hardwareBacked: true,
+    multiSig: false,
+    arbitraryDigest: true,
+    unattended: true,
+    kind: "vault",
+  };
   private readonly client: VaultClientLike;
   private readonly mountPath: string;
   private readonly keyName: string;

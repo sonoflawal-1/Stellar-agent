@@ -22,6 +22,9 @@ import {
   decodeOwnerTransferredEvent,
   decodeRegisteredEvent,
   decodeUriUpdatedEvent,
+  listEvents,
+  type EventPage,
+  type EventPageCursor,
 } from "./index.js";
 
 test("decodeRegisteredEvent decodes valid Registered event", () => {
@@ -352,4 +355,115 @@ test("exhaustive switch over BearEvent compiles and handles every event", () => 
     value: [2n, 10_000_000n],
   });
   assert.equal(describeBearEvent(jobCreated), "job-created:2");
+});
+
+function makeRegisteredEvent(agentId: bigint) {
+  const owner = Keypair.random().publicKey();
+  return {
+    topic: [
+      nativeToScVal(IdentityEvents.Registered, { type: "symbol" }),
+      new Address(owner).toScVal(),
+    ],
+    value: nativeToScVal(agentId),
+  };
+}
+
+test("listEvents returns an empty page when no events exist", async () => {
+  const page: EventPage = await listEvents({
+    events: [],
+    limit: 10,
+  });
+
+  assert.deepEqual(page.items, []);
+  assert.equal(page.nextCursor, undefined);
+  assert.equal(page.hasMore, false);
+});
+
+test("listEvents marks the last page with hasMore=false and no nextCursor", async () => {
+  const events = [makeRegisteredEvent(1n), makeRegisteredEvent(2n)];
+
+  const first = await listEvents({ events, limit: 2 });
+  assert.equal(first.items.length, 2);
+  assert.equal(first.hasMore, false);
+  assert.equal(first.nextCursor, undefined);
+
+  const second = await listEvents({
+    events,
+    limit: 2,
+    cursor: first.nextCursor,
+  });
+  assert.deepEqual(second.items, []);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextCursor, undefined);
+});
+
+test("listEvents paginates across multiple pages with typed cursors", async () => {
+  const events = [
+    makeRegisteredEvent(1n),
+    makeRegisteredEvent(2n),
+    makeRegisteredEvent(3n),
+  ];
+
+  const first = await listEvents({ events, limit: 2 });
+  assert.equal(first.items.length, 2);
+  assert.equal(first.hasMore, true);
+  assert.ok(first.nextCursor !== undefined);
+
+  const cursor: EventPageCursor = first.nextCursor;
+  const second = await listEvents({ events, limit: 2, cursor });
+  assert.equal(second.items.length, 1);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextCursor, undefined);
+  assert.equal(second.items[0].agentId, 3n);
+});
+
+test("listEvents rejects invalid cursors", async () => {
+  const events = [makeRegisteredEvent(1n)];
+
+  await assert.rejects(
+    () => listEvents({ events, limit: 1, cursor: "not-a-valid-cursor" }),
+    /invalid cursor/i,
+  );
+  await assert.rejects(
+    () => listEvents({ events, limit: 1, cursor: "" }),
+    /invalid cursor/i,
+  );
+});
+
+test("listEvents rejects non-positive limits", async () => {
+  const events = [makeRegisteredEvent(1n)];
+
+  await assert.rejects(
+    () => listEvents({ events, limit: 0 }),
+    /limit/i,
+  );
+  await assert.rejects(
+    () => listEvents({ events, limit: -1 }),
+    /limit/i,
+  );
+});
+
+test("listEvents enforces authorization and rejects unauthorized callers", async () => {
+  const events = [makeRegisteredEvent(1n)];
+  const authorized = Keypair.random().publicKey();
+  const unauthorized = Keypair.random().publicKey();
+
+  const page = await listEvents({
+    events,
+    limit: 10,
+    caller: authorized,
+    authorizedCallers: [authorized],
+  });
+  assert.equal(page.items.length, 1);
+
+  await assert.rejects(
+    () =>
+      listEvents({
+        events,
+        limit: 10,
+        caller: unauthorized,
+        authorizedCallers: [authorized],
+      }),
+    /unauthorized/i,
+  );
 });
