@@ -74,6 +74,99 @@ export interface JobEvent {
 const SIMULATION_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
 /**
+ * Standardized pagination options accepted by every SDK list operation.
+ *
+ * Cursors are opaque, base64url-encoded strings produced by a previous
+ * {@link PageResult.nextCursor}. Passing a malformed cursor throws an
+ * `Error` before any RPC call is made.
+ */
+export interface PaginationOptions {
+  /** Opaque cursor returned as `nextCursor` by a previous page. */
+  cursor?: string;
+  /** Maximum number of items to return. Defaults to 20, clamped to 100. */
+  limit?: number;
+}
+
+/**
+ * Standardized page result returned by every SDK list operation.
+ *
+ * `nextCursor` is `undefined` when there are no further pages.
+ */
+export interface PageResult<T> {
+  /** The items in this page, ordered deterministically. */
+  items: T[];
+  /** Cursor to pass to the next call, or `undefined` when exhausted. */
+  nextCursor?: string;
+  /** Whether more items exist beyond this page. */
+  hasMore: boolean;
+}
+
+/** Maximum page size accepted by list operations. */
+export const MAX_PAGE_LIMIT = 100;
+
+/** Default page size used by list operations. */
+export const DEFAULT_PAGE_LIMIT = 20;
+
+const encodeCursor = (startId: bigint): string =>
+  Buffer.from(startId.toString(), "utf8").toString("base64url");
+
+const decodeCursor = (cursor: string): bigint => {
+  if (typeof cursor !== "string" || cursor.length === 0) {
+    throw new Error("invalid pagination cursor");
+  }
+  let decoded: string;
+  try {
+    decoded = Buffer.from(cursor, "base64url").toString("utf8");
+  } catch {
+    throw new Error("invalid pagination cursor");
+  }
+  if (!/^\d+$/.test(decoded)) throw new Error("invalid pagination cursor");
+  const value = BigInt(decoded);
+  if (value < 1n) throw new Error("invalid pagination cursor");
+  return value;
+};
+
+const resolvePagination = (
+  options: PaginationOptions = {},
+): { startId: bigint; limit: number } => {
+  const limit = options.limit ?? DEFAULT_PAGE_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error("limit must be a positive integer");
+  }
+  const startId = options.cursor !== undefined ? decodeCursor(options.cursor) : 1n;
+  return { startId, limit: Math.min(limit, MAX_PAGE_LIMIT) };
+};
+
+/**
+ * Options accepted by {@link CommerceClient.estimateResourceBudget}.
+ */
+export interface ResourceBudgetOptions {
+  /**
+   * Safety margin applied on top of the simulated resource fee, expressed as a
+   * fraction (e.g. `0.1` = +10%). Must be >= 0 and <= 1. Defaults to `0.1`.
+   */
+  safetyMargin?: number;
+}
+
+/**
+ * Resource-budget estimate for a transaction, derived from simulation.
+ */
+export interface ResourceBudgetEstimate {
+  /** Simulated resource fee in stroops. */
+  resourceFee: bigint;
+  /** Simulated inclusion (base) fee in stroops. */
+  inclusionFee: bigint;
+  /** Simulated total fee (inclusion + resource) in stroops. */
+  totalFee: bigint;
+  /** Safety margin fraction applied (0–1). */
+  safetyMargin: number;
+  /** Recommended fee budget in stroops, including the safety margin. */
+  recommendedFee: bigint;
+  /** The base64-encoded simulated (unsigned) transaction envelope. */
+  transactionXdr: string;
+}
+
+/**
  * A single job definition for {@link CommerceClient.batchCreateJobs}.
  *
  * Mirrors the on-chain `JobRequest` struct consumed by the contract's
@@ -934,27 +1027,28 @@ export class CommerceClient extends BaseClient {
   }
 
   /**
-   * Fetch all jobs assigned to a specific provider.
+   * Fetch a page of jobs assigned to a specific provider.
    *
-   * Calls `jobs_by_provider` on the commerce contract.
+   * Calls `jobs_by_provider` on the commerce contract. Read-only: no signer
+   * or authorization is required, and any caller may list any provider's jobs.
    *
    * @param provider - Stellar public key (G...) of the provider.
-   * @param startId - Starting job ID to scan from (default: 1n).
-   * @param limit - Maximum number of jobs to return (default: 100).
-   * @returns Array of jobs assigned to the provider.
+   * @param options - Standardized pagination options (`cursor`, `limit`).
+   * @returns A {@link PageResult} of jobs assigned to the provider.
+   * @throws {Error} If `cursor` is malformed or `limit` is not a positive integer.
    */
   async jobsByProvider(
     provider: string,
-    startId: bigint = 1n,
-    limit: number = 100,
-  ): Promise<Job[]> {
+    options: PaginationOptions = {},
+  ): Promise<PageResult<Job>> {
+    const { startId, limit } = resolvePagination(options);
     const op = this.contract.call(
       "jobs_by_provider",
       new Address(provider).toScVal(),
       nativeToScVal(startId, { type: "u64" }),
       nativeToScVal(limit, { type: "u32" }),
     );
-    return await this.simulate(op, (v) => {
+    const jobs = await this.simulate(op, (v) => {
       const native = scValToNative(v);
       if (!Array.isArray(native)) return [];
       return native.map((j: any) => ({
@@ -976,59 +1070,64 @@ export class CommerceClient extends BaseClient {
         updated_at: BigInt(j.updated_at ?? 0),
       })) as Job[];
     });
+    const hasMore = jobs.length === limit;
+    const last = jobs[jobs.length - 1];
+    return {
+      items: jobs,
+      hasMore,
+      nextCursor: hasMore && last ? encodeCursor(last.id + 1n) : undefined,
+    };
   }
 
   /** Alias for jobsByProvider matching contract snake_case naming */
   async jobs_by_provider(
     provider: string,
-    startId: bigint = 1n,
-    limit: number = 100,
-  ): Promise<Job[]> {
-    return this.jobsByProvider(provider, startId, limit);
+    options: PaginationOptions = {},
+  ): Promise<PageResult<Job>> {
+    return this.jobsByProvider(provider, options);
   }
 
   /**
-   * Fetch all jobs assigned to a specific provider.
+   * Fetch a page of jobs assigned to a specific provider.
    *
    * Typed alias for {@link jobsByProvider} with the method name from the
    * issue spec (#543). Calls `jobs_by_provider` on the commerce contract.
+   * Read-only: no authorization required.
    *
    * @param provider - Stellar public key (G...) of the provider.
-   * @param startId - Starting job ID to scan from (default: 1n).
-   * @param limit - Maximum number of jobs to return (default: 100).
-   * @returns Array of jobs assigned to the provider.
+   * @param options - Standardized pagination options (`cursor`, `limit`).
+   * @returns A {@link PageResult} of jobs assigned to the provider.
    */
   async getJobsByProvider(
     provider: string,
-    startId: bigint = 1n,
-    limit: number = 100,
-  ): Promise<Job[]> {
-    return this.jobsByProvider(provider, startId, limit);
+    options: PaginationOptions = {},
+  ): Promise<PageResult<Job>> {
+    return this.jobsByProvider(provider, options);
   }
 
   /**
-   * Fetch all jobs created by a specific client.
+   * Fetch a page of jobs created by a specific client.
    *
-   * Calls `jobs_by_client` on the commerce contract, scanning forward from
-   * `startId` (#543).
+   * Calls `jobs_by_client` on the commerce contract. Read-only: no signer or
+   * authorization is required, and any caller may list any client's jobs.
    *
    * @param client - Stellar public key (G...) of the client.
-   * @param startId - Starting job ID to scan from (default: 1n).
-   * @param limit - Maximum number of jobs to return (default: 100).
-   * @returns Array of jobs created by the client.
+   * @param options - Standardized pagination options (`cursor`, `limit`).
+   * @returns A {@link PageResult} of jobs created by the client.
+   * @throws {Error} If `cursor` is malformed or `limit` is not a positive integer.
    */
   async getJobsByClient(
     client: string,
-    startId: bigint = 1n,
-    limit: number = 100,
-  ): Promise<Job[]> {
+    options: PaginationOptions = {},
+  ): Promise<PageResult<Job>> {
+    const { startId, limit } = resolvePagination(options);
     const op = this.contract.call(
       "jobs_by_client",
       new Address(client).toScVal(),
       nativeToScVal(startId, { type: "u64" }),
       nativeToScVal(limit, { type: "u32" }),
     );
-    return await this.simulate(op, (v) => {
+    const jobs = await this.simulate(op, (v) => {
       const native = scValToNative(v);
       if (!Array.isArray(native)) return [];
       return native.map((j: any) => ({
@@ -1050,47 +1149,49 @@ export class CommerceClient extends BaseClient {
         updated_at: BigInt(j.updated_at ?? 0),
       })) as Job[];
     });
+    const hasMore = jobs.length === limit;
+    const last = jobs[jobs.length - 1];
+    return {
+      items: jobs,
+      hasMore,
+      nextCursor: hasMore && last ? encodeCursor(last.id + 1n) : undefined,
+    };
   }
 
   /**
-   * List jobs with optional pagination (#542).
+   * List jobs with standardized cursor pagination (#542, #1108).
    *
    * Reads the total job count via `job_count`, then fetches jobs in parallel
-   * batches starting from `startId`. Null/missing jobs are filtered out.
+   * batches starting from the cursor position. Null/missing jobs are filtered
+   * out. Read-only: no signer or authorization is required.
    *
-   * @param options.startId - First job ID to include (default: 1n).
-   * @param options.limit - Maximum number of jobs to return (default: 20).
-   * @returns Array of Job objects, ordered by ID ascending.
+   * @param options - Standardized pagination options (`cursor`, `limit`).
+   * @returns A {@link PageResult} of jobs ordered by ID ascending.
+   * @throws {Error} If `cursor` is malformed or `limit` is not a positive integer.
    *
    * @example
    * ```typescript
-   * // First page of 10 jobs
-   * const page1 = await commerce.listJobs({ startId: 1n, limit: 10 });
-   * // Next page
-   * const page2 = await commerce.listJobs({ startId: 11n, limit: 10 });
+   * const page1 = await commerce.listJobs({ limit: 10 });
+   * const page2 = await commerce.listJobs({ cursor: page1.nextCursor, limit: 10 });
    * ```
    */
-  async listJobs(options: { startId?: bigint; limit?: number } = {}): Promise<Job[]> {
-    const startId = options.startId ?? 1n;
-    const limit = options.limit ?? 20;
-
-    // Clamp limit to a sensible max to avoid unbounded parallel requests.
-    const effectiveLimit = Math.min(limit, 100);
+  async listJobs(options: PaginationOptions = {}): Promise<PageResult<Job>> {
+    const { startId, limit } = resolvePagination(options);
 
     let totalCount: bigint;
     try {
       totalCount = await this.jobCount();
     } catch {
-      return [];
+      return { items: [], hasMore: false };
     }
 
-    if (totalCount === 0n) return [];
+    if (totalCount === 0n) return { items: [], hasMore: false };
 
     // Determine the range of IDs to fetch.
     const maxId = totalCount; // IDs are 1-based, so last ID == totalCount
-    if (startId > maxId) return [];
+    if (startId > maxId) return { items: [], hasMore: false };
 
-    const endId = startId + BigInt(effectiveLimit) - 1n;
+    const endId = startId + BigInt(limit) - 1n;
     const clampedEnd = endId > maxId ? maxId : endId;
 
     // Fetch all jobs in the range in parallel.
@@ -1100,7 +1201,13 @@ export class CommerceClient extends BaseClient {
     }
 
     const results = await Promise.all(promises);
-    return results.filter((j): j is Job => j !== null);
+    const items = results.filter((j): j is Job => j !== null);
+    const hasMore = clampedEnd < maxId;
+    return {
+      items,
+      hasMore,
+      nextCursor: hasMore ? encodeCursor(clampedEnd + 1n) : undefined,
+    };
   }
 
   async jobCount(): Promise<bigint> {
@@ -2067,6 +2174,42 @@ export class CommerceClient extends BaseClient {
       inclusionFee: sim.inclusionFee,
       events: sim.events,
       transactionXdr: sim.transactionXdr,
+    };
+  }
+
+  /**
+   * Estimate the resource budget for a transaction from a simulation result
+   * (#1109).
+   *
+   * Applies a configurable safety margin on top of the simulated total fee
+   * (inclusion + resource). Simulation-only: nothing is submitted and no
+   * signer is required. Authorization rules mirror the underlying operation —
+   * the simulated source address is used, so contract-level auth failures are
+   * surfaced as {@link BearContractError}.
+   *
+   * @param simulation - A {@link SimulationResult} from {@link simulate}.
+   * @param options - Optional safety margin configuration.
+   * @returns A {@link ResourceBudgetEstimate} with the recommended fee budget.
+   * @throws {Error} If `safetyMargin` is outside the range `[0, 1]`.
+   */
+  estimateResourceBudget<T>(
+    simulation: SimulationResult<T>,
+    options: ResourceBudgetOptions = {},
+  ): ResourceBudgetEstimate {
+    const safetyMargin = options.safetyMargin ?? 0.1;
+    if (!Number.isFinite(safetyMargin) || safetyMargin < 0 || safetyMargin > 1) {
+      throw new Error("safetyMargin must be between 0 and 1");
+    }
+    const totalFee = simulation.inclusionFee + simulation.resourceFee;
+    const marginBps = BigInt(Math.round(safetyMargin * 10_000));
+    const recommendedFee = totalFee + (totalFee * marginBps) / 10_000n;
+    return {
+      resourceFee: simulation.resourceFee,
+      inclusionFee: simulation.inclusionFee,
+      totalFee,
+      safetyMargin,
+      recommendedFee,
+      transactionXdr: simulation.transactionXdr,
     };
   }
 

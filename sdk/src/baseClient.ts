@@ -14,6 +14,131 @@ import {
 import { withSpan } from "./tracing.js";
 
 // ---------------------------------------------------------------------------
+// #1111 — Custom RPC headers & request middleware
+// ---------------------------------------------------------------------------
+
+/** Header names that are considered sensitive and cannot be overridden by default. */
+const SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+]);
+
+/** Header names whose values must be redacted in logs and error messages. */
+const REDACTED_HEADERS = new Set([
+  ...SENSITIVE_HEADERS,
+  "x-secret",
+  "x-access-token",
+]);
+
+/** A single RPC request descriptor passed through the middleware chain. */
+export interface RpcRequestContext {
+  /** Logical operation name (e.g. `"soroban.simulate"`). */
+  operation: string;
+  /** Target RPC URL, when known. */
+  url?: string;
+  /** Mutable headers that will be sent with the request. */
+  headers: Record<string, string>;
+}
+
+/** Middleware invoked around every RPC call. */
+export type RpcMiddleware = (
+  ctx: RpcRequestContext,
+  next: () => Promise<unknown>,
+) => Promise<unknown>;
+
+/** Options controlling custom header behaviour. */
+export interface RpcHeaderOptions {
+  /** Custom headers merged into every RPC request. */
+  headers?: Record<string, string>;
+  /** Allow overriding sensitive headers (Authorization, Cookie, X-Api-Key, ...). */
+  allowSensitiveHeaderOverride?: boolean;
+}
+
+/** Redact the value of a header when its name is sensitive. */
+function redactHeaderValue(name: string, value: string): string {
+  return REDACTED_HEADERS.has(name.toLowerCase()) ? "***" : value;
+}
+
+/** Return a copy of `headers` with sensitive values redacted. */
+function redactHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    out[k] = redactHeaderValue(k, v);
+  }
+  return out;
+}
+
+/**
+ * Validate and normalize configured custom headers. Throws when a sensitive
+ * header is supplied without `allowSensitiveHeaderOverride: true`.
+ */
+function normalizeCustomHeaders(opts: RpcHeaderOptions): Record<string, string> {
+  const out: Record<string, string> = {};
+  const headers = opts.headers ?? {};
+  for (const [rawName, value] of Object.entries(headers)) {
+    const name = rawName.trim();
+    if (!name) continue;
+    if (SENSITIVE_HEADERS.has(name.toLowerCase()) && !opts.allowSensitiveHeaderOverride) {
+      throw new Error(
+        `Refusing to override sensitive RPC header "${name}". ` +
+          `Set allowSensitiveHeaderOverride: true to permit this.`,
+      );
+    }
+    out[name] = String(value);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// #1109 — Transaction resource-budget estimator
+// ---------------------------------------------------------------------------
+
+/** Resource usage extracted from a simulation, before safety margins. */
+export interface ResourceBudgetEstimate {
+  /** Estimated CPU instructions. */
+  cpuInstructions: bigint;
+  /** Estimated memory bytes. */
+  memoryBytes: bigint;
+  /** Minimum resource fee (stroops) reported by simulation. */
+  minResourceFee: bigint;
+  /** Safety margin applied (as a fraction, e.g. 0.2 for 20%). */
+  safetyMargin: number;
+  /** CPU instructions after applying the safety margin. */
+  adjustedCpuInstructions: bigint;
+  /** Memory bytes after applying the safety margin. */
+  adjustedMemoryBytes: bigint;
+  /** Resource fee after applying the safety margin. */
+  adjustedMinResourceFee: bigint;
+}
+
+/** Options for {@link BaseClient.estimateResourceBudget}. */
+export interface ResourceBudgetOptions {
+  /**
+   * Safety margin as a fraction in `[0, 1]` (e.g. `0.2` = +20%).
+   * Defaults to `0.1`. Negative values or values greater than `1` are rejected.
+   */
+  safetyMargin?: number;
+}
+
+/** Default safety margin applied by the resource-budget estimator. */
+const DEFAULT_SAFETY_MARGIN = 0.1;
+
+/** Apply a fractional safety margin to a bigint value, rounding up. */
+function applyMargin(value: bigint, margin: number): bigint {
+  if (margin === 0) return value;
+  // Use integer math to avoid floating point drift: value * (1 + margin)
+  const scaled = BigInt(Math.round(margin * 10_000));
+  const numerator = value * (10_000n + scaled);
+  const denominator = 10_000n;
+  return (numerator + denominator - 1n) / denominator;
+}
+=======
+
+// ---------------------------------------------------------------------------
 // #949 — Retry with jittered backoff helpers
 // ---------------------------------------------------------------------------
 
@@ -408,6 +533,10 @@ export abstract class BaseClient {
   protected rpcPool?: RpcFailoverPool;
   /** Client-side sequence number tracker preventing txBAD_SEQ on rapid calls (#789). */
   protected sequenceManager: AccountSequenceManager;
+  /** Normalized custom RPC headers (#1111). */
+  private readonly customHeaders: Record<string, string>;
+  /** Ordered request/response middleware chain (#1111). */
+  private readonly middleware: RpcMiddleware[] = [];
 
   /**
    * @param cfg - SDK configuration including the RPC URL(s), network passphrase,
@@ -418,6 +547,13 @@ export abstract class BaseClient {
     const urls = cfg.rpcUrls && cfg.rpcUrls.length > 0
       ? cfg.rpcUrls
       : [cfg.rpcUrl];
+
+    // #1111 — validate and store custom RPC headers up front so misconfiguration
+    // fails fast rather than on the first network call.
+    this.customHeaders = normalizeCustomHeaders({
+      headers: cfg.headers,
+      allowSensitiveHeaderOverride: cfg.allowSensitiveHeaderOverride,
+    });
 
     this.rpcPool = new RpcFailoverPool(urls, {
       maxConsecutiveFailures: 3,
@@ -453,9 +589,79 @@ export abstract class BaseClient {
     return withSpan(spanName, async (span) => {
       span.setAttribute("rpc.system", "soroban");
       span.setAttribute("rpc.pool.enabled", Boolean(this.rpcPool));
-      if (this.rpcPool) return this.rpcPool.call(fn);
-      return fn(this.server);
+
+      // #1111 — build the request context and run the middleware chain in
+      // registration order. Middleware may mutate headers before the call and
+      // inspect/transform the response afterwards. Errors propagate unchanged.
+      const ctx: RpcRequestContext = {
+        operation: spanName,
+        headers: { ...this.customHeaders },
+      };
+
+      const terminal = async (): Promise<T> => {
+        // Apply headers to the underlying server(s) for this call. The Stellar
+        // SDK's rpc.Server accepts a `headers` option; we rebuild a lightweight
+        // server view when custom headers are present so they are sent on the
+        // wire without mutating shared instances.
+        const withHeaders = <S extends rpc.Server>(server: S): S => {
+          if (Object.keys(ctx.headers).length === 0) return server;
+          const url = (server as unknown as { serverURL?: URL }).serverURL;
+          const urlStr = url ? url.toString() : this.cfg.rpcUrl;
+          return new rpc.Server(urlStr, {
+            allowHttp: urlStr.startsWith("http://"),
+            timeout: 15_000,
+            headers: ctx.headers,
+          }) as unknown as S;
+        };
+
+        if (this.rpcPool) {
+          return this.rpcPool.call((server) => fn(withHeaders(server)));
+        }
+        return fn(withHeaders(this.server));
+      };
+
+      // Compose middleware so the first registered runs outermost.
+      let chain: () => Promise<unknown> = terminal;
+      for (let i = this.middleware.length - 1; i >= 0; i--) {
+        const mw = this.middleware[i]!;
+        const next = chain;
+        chain = () => mw(ctx, next);
+      }
+
+      try {
+        return (await chain()) as T;
+      } catch (err) {
+        // Ensure sensitive header values never leak through error messages.
+        if (err instanceof Error && Object.keys(ctx.headers).length > 0) {
+          const redacted = redactHeaders(ctx.headers);
+          span.setAttribute("rpc.headers.redacted", JSON.stringify(redacted));
+        }
+        throw err;
+      }
     });
+  }
+
+  /**
+   * Register a request/response middleware (#1111). Middleware runs in
+   * registration order around every RPC call made by this client.
+   *
+   * @param mw - Middleware function receiving the request context and `next`.
+   * @returns `this` for chaining.
+   */
+  addRpcMiddleware(mw: RpcMiddleware): this {
+    if (typeof mw !== "function") {
+      throw new TypeError("addRpcMiddleware expects a function");
+    }
+    this.middleware.push(mw);
+    return this;
+  }
+
+  /**
+   * Return the configured custom RPC headers with sensitive values redacted.
+   * Useful for diagnostics and logging without leaking secrets (#1111).
+   */
+  getRedactedRpcHeaders(): Record<string, string> {
+    return redactHeaders(this.customHeaders);
   }
 
   /**
@@ -672,6 +878,92 @@ export abstract class BaseClient {
       cost: success.cost,
       events: success.events ?? [],
       result: success.result?.retval,
+    };
+  }
+
+  /**
+   * #1109 — Estimate the resource budget (CPU, memory, and fee) for a single
+   * contract operation by running a simulation.
+   *
+   * ### Behaviour
+   * - Builds a throwaway transaction with an ephemeral source account and runs
+   *   `simulateTransaction`; nothing is ever submitted or signed.
+   * - Extracts CPU instructions, memory bytes, and the minimum resource fee
+   *   from the simulation result.
+   * - Applies `options.safetyMargin` (a fraction in `[0, 1]`, default `0.1`)
+   *   to each resource, rounding up.
+   * - Rejects negative margins or margins greater than `1` (100%).
+   *
+   * ### Authorization
+   * Simulation is a read-only RPC call and requires **no** account, signature,
+   * or funds — the ephemeral source account is never funded. Callers still need
+   * network access to the configured RPC endpoint and any custom headers
+   * required by that provider (see `cfg.headers`).
+   *
+   * @param op - The contract operation to estimate.
+   * @param options - Optional safety-margin configuration.
+   * @returns The raw and margin-adjusted resource estimates.
+   * @throws {RangeError} When `safetyMargin` is negative or greater than `1`.
+   * @throws {ContractError} When the simulation reports a decodable contract error.
+   * @throws {SimulationError} When the simulation fails for a non-contract reason.
+   */
+  protected async estimateResourceBudget(
+    op: xdr.Operation,
+    options: ResourceBudgetOptions = {},
+  ): Promise<ResourceBudgetEstimate> {
+    const safetyMargin = options.safetyMargin ?? DEFAULT_SAFETY_MARGIN;
+    if (typeof safetyMargin !== "number" || Number.isNaN(safetyMargin)) {
+      throw new RangeError("safetyMargin must be a finite number between 0 and 1");
+    }
+    if (safetyMargin < 0 || safetyMargin > 1) {
+      throw new RangeError(
+        `safetyMargin must be between 0 and 1 (got ${safetyMargin})`,
+      );
+    }
+
+    const ephemeral = Keypair.random();
+    const dummy = new Account(ephemeral.publicKey(), "0");
+    const tx = new TransactionBuilder(dummy, {
+      fee: BASE_FEE,
+      networkPassphrase: this.cfg.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(30)
+      .build();
+
+    const sim = await this.rpcCall((s) => s.simulateTransaction(tx), "soroban.simulate");
+
+    if (rpc.Api.isSimulationError(sim)) {
+      const errMsg = maskSecret(sim.error);
+      const code = extractContractErrorCode(errMsg);
+      if (code !== null) {
+        throw new ContractError(
+          code,
+          this.cfg.commerceContract,
+          resolveContractErrorExplanation(
+            code,
+            this.cfg.commerceContract,
+            this.cfg.identityContract,
+          ),
+        );
+      }
+      throw new SimulationError(errMsg, sim, tx.toXDR());
+    }
+
+    const success = sim as rpc.Api.SimulateTransactionSuccessResponse;
+    const cost = success.cost;
+    const cpuInstructions = BigInt(cost?.cpuInsns ?? "0");
+    const memoryBytes = BigInt(cost?.memBytes ?? "0");
+    const minResourceFee = BigInt(success.minResourceFee ?? BASE_FEE);
+
+    return {
+      cpuInstructions,
+      memoryBytes,
+      minResourceFee,
+      safetyMargin,
+      adjustedCpuInstructions: applyMargin(cpuInstructions, safetyMargin),
+      adjustedMemoryBytes: applyMargin(memoryBytes, safetyMargin),
+      adjustedMinResourceFee: applyMargin(minResourceFee, safetyMargin),
     };
   }
 

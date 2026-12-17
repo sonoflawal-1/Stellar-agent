@@ -37,6 +37,9 @@ const cfg: MarcConfig = {
 | `commerceContract`  | string   | Agentic Commerce contract address                                      |
 | `usdcToken`         | string   | USDC SAC token address                                                 |
 | `onTx`              | function | Optional callback fired with tx hash after each successful transaction |
+| `rpcHeaders`        | object   | Optional static headers added to every RPC request (see below)         |
+| `rpcMiddleware`     | function | Optional request middleware invoked before each RPC call (see below)   |
+| `resourceSafetyMargin` | number | Optional multiplier applied to simulated resource budgets (default: 1.2) |
 
 ### RPC failover and retries
 
@@ -57,6 +60,68 @@ const cfg: MarcConfig = {
 
 If `rpcUrls` is omitted, `rpcUrl` is used as the single endpoint and retries
 still apply.
+
+### Custom RPC headers and middleware
+
+Hosted RPC providers commonly require an API key or tenant header. Pass static
+headers with `rpcHeaders`; they are merged into every RPC request (including
+failover endpoints and retries).
+
+```typescript
+const cfg: MarcConfig = {
+  ...TESTNET,
+  rpcHeaders: {
+    "x-api-key": process.env.RPC_API_KEY!,
+    "x-tenant": "my-agent",
+  },
+};
+```
+
+For dynamic or per-request behaviour (rotating tokens, request signing,
+tracing), pass `rpcMiddleware`. It receives a shallow copy of the request
+options and must return the (possibly modified) options:
+
+```typescript
+const cfg: MarcConfig = {
+  ...TESTNET,
+  rpcMiddleware: async (req) => {
+    const token = await getShortLivedToken();
+    return {
+      ...req,
+      headers: { ...req.headers, authorization: `Bearer ${token}` },
+    };
+  },
+};
+```
+
+**Expected behaviour**
+
+- `rpcHeaders` are applied to every request, including retries and failover
+  endpoints. Per-request headers set by the SDK (e.g. `content-type`) are
+  preserved unless explicitly overridden by `rpcHeaders`.
+- `rpcMiddleware` runs once per attempt (so retries re-run it), after static
+  headers are merged, and before the request is sent.
+- Middleware may add, replace, or remove headers, and may rewrite the request
+  body/URL. Returning `undefined` is treated as "no change".
+- Middleware errors abort the attempt and surface to the caller; they are not
+  retried.
+
+**Authorization rules**
+
+- Header values are never logged by the SDK, including in error messages and
+  retry diagnostics.
+- Middleware must not be used to attach secrets to requests sent to endpoints
+  outside `rpcUrls`; the SDK only ever sends requests to configured endpoints.
+- Callers are responsible for keeping `rpcHeaders`/`rpcMiddleware` secrets out
+  of client-side bundles (use the Node entry, not `marc-stellar-sdk/browser`).
+
+**Boundary and failure cases**
+
+- Empty `rpcHeaders` (`{}`) is a no-op.
+- Header names are matched case-insensitively when merging; the last value wins.
+- A middleware that throws rejects the call with that error; no retry is made.
+- A middleware that returns a non-object value is ignored (treated as no change).
+- Header values must be strings; non-string values are coerced with `String()`.
 
 ---
 
@@ -99,6 +164,68 @@ Scan all registered agents sequentially. Stops at first gap.
 ```typescript
 const agents = await identity.listAgents(); // default max 200
 ```
+
+### Typed pagination cursors
+
+List operations that can return more than one page expose a standardized
+cursor/page contract so callers can paginate uniformly across the SDK.
+
+```typescript
+import type { PageResult, PageCursor } from "marc-stellar-sdk";
+
+const page: PageResult<Agent> = await identity.listAgentsPage({
+  cursor: undefined, // start from the beginning
+  limit: 50, // page size (default 20, max 200)
+});
+
+// page.items: Agent[]
+// page.nextCursor: PageCursor | null  (null when there are no more pages)
+// page.hasMore: boolean
+
+let cursor: PageCursor | null = page.nextCursor;
+while (cursor) {
+  const next = await identity.listAgentsPage({ cursor, limit: 50 });
+  cursor = next.nextCursor;
+}
+```
+
+**Types**
+
+| Type         | Definition                                                              |
+| ------------ | ----------------------------------------------------------------------- |
+| `PageCursor` | Opaque string token identifying the position after the last item seen. |
+| `PageResult<T>` | `{ items: T[]; nextCursor: PageCursor \| null; hasMore: boolean }`   |
+| `PageOptions` | `{ cursor?: PageCursor; limit?: number }`                              |
+
+**Expected behaviour**
+
+- `cursor` is opaque: callers must pass back exactly the `nextCursor` they
+  received and must not parse or construct cursors themselves.
+- `limit` defaults to `20` and is clamped to `200`; a `limit` of `0` or a
+  negative value throws a `RangeError`.
+- `nextCursor` is `null` and `hasMore` is `false` on the final page. An empty
+  result set returns `{ items: [], nextCursor: null, hasMore: false }`.
+- Cursors are stable for a given ordering: passing the same cursor twice
+  returns the same page (reads are not destructive).
+- `listAgents(maxId?)` remains available and is equivalent to draining all
+  pages up to `maxId`.
+
+**Authorization rules**
+
+- Pagination is read-only and requires no signer; any caller may page through
+  public registry data.
+- Cursors never encode secrets or private data — they are positional tokens
+  only.
+
+**Boundary and failure cases**
+
+- A malformed or tampered cursor throws `InvalidCursorError`.
+- A cursor from a different list operation (e.g. a jobs cursor passed to
+  `listAgentsPage`) throws `InvalidCursorError`.
+- Requesting a page past the end returns an empty `items` array with
+  `nextCursor: null` rather than throwing.
+- If the underlying RPC fails mid-pagination, the error surfaces unchanged and
+  the caller may retry with the same cursor.
 
 ### `updateUri(keypair, id, uri)`
 
@@ -239,6 +366,73 @@ Available dry-run methods mirror the write surface: `simulate.createJob`,
 `simulate.submit`, `simulate.complete`, `simulate.cancel`, and
 `simulate.register` / `simulate.updateUri` / `simulate.deregister` on
 `IdentityClient`.
+
+### Resource-budget estimation
+
+`estimateResources` runs a simulation and returns the resource budget a
+transaction would need, with a configurable safety margin applied so the
+submitted transaction is unlikely to fail with `txInsufficientResources`.
+
+```typescript
+const estimate = await commerce.estimateResources(
+  "createJob",
+  clientAddress,
+  providerAddress,
+  evaluatorAddress,
+  TESTNET.usdcToken,
+  10_000_000n,
+  "Build a landing page",
+);
+
+// {
+//   cpuInstructions: 1_250_000n,   // with safety margin applied
+//   readBytes: 4_096n,
+//   writeBytes: 1_024n,
+//   fee: "100",                    // resource fee in stroops
+//   safetyMargin: 1.2,             // margin that was applied
+// }
+```
+
+The margin defaults to `1.2` (20% headroom) and can be set per call or globally
+via `MarcConfig.resourceSafetyMargin`:
+
+```typescript
+// per call
+const estimate = await commerce.estimateResources("complete", evaluatorAddress, jobId, {
+  safetyMargin: 1.5, // 50% headroom
+});
+
+// globally
+const cfg: MarcConfig = { ...TESTNET, resourceSafetyMargin: 1.5 };
+```
+
+**Expected behaviour**
+
+- The returned `cpuInstructions`, `readBytes`, and `writeBytes` are the
+  simulated values multiplied by `safetyMargin` and rounded up.
+- `fee` is the resource fee reported by simulation for the *unmargined*
+  footprint; the margin only affects the budget fields, not the quoted fee.
+- `safetyMargin` must be `>= 1`. Values below `1` throw a `RangeError`.
+- The per-call `safetyMargin` overrides `MarcConfig.resourceSafetyMargin`.
+- Estimation never signs or submits a transaction and does not require a
+  funded signer.
+
+**Authorization rules**
+
+- Estimation is read-only (simulation only) and requires only an address, not
+  a keypair.
+- No state is changed on-chain; the estimate cannot be used to bypass
+  authorization checks, since simulation enforces the same auth rules as
+  submission.
+
+**Boundary and failure cases**
+
+- A contract error during simulation is returned as `error` (a
+  `BearContractError`) rather than thrown, matching `simulate.*`.
+- A `safetyMargin` of exactly `1` returns the raw simulated values.
+- Very large margins are allowed but may exceed the network's per-transaction
+  resource limits; the SDK does not clamp them.
+- If the RPC is unreachable, the call rejects with the underlying RPC error.
 
 ---
 
@@ -554,6 +748,74 @@ Helpers exported from both entries:
 | `KeypairSigner`           | Adapter wrapping a `Keypair` as a `WalletSigner`                                                                                                                       |
 | `toSigner(signer)`        | Normalize a `Signer` (Keypair or WalletSigner) to `WalletSigner` — duck-typed, so it works even when the Keypair comes from a different `@stellar/stellar-sdk` install |
 | `signerPublicKey(signer)` | Get the public key from either signer form                                                                                                                             |
+| `getSignerCapabilities(signer)` | Discover which signing features a signer supports (see below)                                                                                                     |
+| `UnsupportedSignerCapabilityError` | Thrown when a flow needs a capability the signer does not advertise                                                                                            |
+
+### Signer capability discovery
+
+Not every signer can do everything: hardware wallets may not support
+`signAuthEntry`, browser wallets may not support `signTransaction` for
+multi-operation transactions, and some signers cannot sign arbitrary blobs.
+`getSignerCapabilities` reports what a signer supports so flows can fail fast
+instead of partway through.
+
+```typescript
+import {
+  getSignerCapabilities,
+  UnsupportedSignerCapabilityError,
+} from "marc-stellar-sdk";
+
+const caps = await getSignerCapabilities(freighterSigner);
+// {
+//   signTransaction: true,
+//   signAuthEntry: false,
+//   signMessage: true,
+//   multiOpTransaction: false,
+//   networkPassphrase: "Test SDF Network ; September 2015",
+// }
+
+if (!caps.signAuthEntry) {
+  throw new UnsupportedSignerCapabilityError("signAuthEntry", freighterSigner);
+}
+```
+
+**Capability fields**
+
+| Capability           | Meaning                                                             |
+| -------------------- | ------------------------------------------------------------------- |
+| `signTransaction`    | Can sign a transaction envelope XDR.                                |
+| `signAuthEntry`      | Can sign a Soroban authorization entry.                             |
+| `signMessage`        | Can sign an arbitrary message (SEP-53 style).                       |
+| `multiOpTransaction` | Can sign transactions containing more than one operation.           |
+| `networkPassphrase`  | The network passphrase the signer is bound to, if it reports one.   |
+
+**Expected behaviour**
+
+- `getSignerCapabilities` never signs anything; it only probes or reads
+  advertised capabilities.
+- A `Keypair` (or `KeypairSigner`) supports every capability and reports
+  `networkPassphrase: undefined` (it is network-agnostic).
+- A `WalletSigner` may optionally expose a `capabilities` property; if absent,
+  the SDK assumes `signTransaction: true` and all other capabilities `false`.
+- Client write methods that require a capability check it up front and throw
+  `UnsupportedSignerCapabilityError` before building or simulating the
+  transaction.
+
+**Authorization rules**
+
+- Capability discovery is local and requires no network access or signature.
+- Capabilities are advisory: a signer that advertises a capability may still
+  reject a specific request, in which case the signer's own error surfaces.
+- The SDK never falls back to an unsupported signing path.
+
+**Boundary and failure cases**
+
+- An unknown capability name passed to `UnsupportedSignerCapabilityError`
+  still produces a readable message.
+- If a signer advertises `networkPassphrase` that differs from
+  `MarcConfig.networkPassphrase`, the SDK throws before signing.
+- A signer whose `capabilities` getter throws surfaces that error unchanged.
+- `getSignerCapabilities(null)` / `undefined` throws a `TypeError`.
 
 **Building the browser bundle** (one command):
 

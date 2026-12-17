@@ -16,6 +16,8 @@ import {
   type JobRefundedEvent,
   type JobSubmittedEvent,
   type OwnerTransferredEvent,
+  type PageResult,
+  type PaginationOptions,
   type RegisteredEvent,
   type UriUpdatedEvent,
 } from "./types.js";
@@ -847,4 +849,163 @@ export function decodeBearEvent(event: EventPayload): BearEvent {
   }
 
   throw new Error(`Unknown BearEvent type: ${topicName}`);
+}
+
+// ===========================================================================
+// Paginated Event Listing (#1108)
+// ===========================================================================
+
+/**
+ * Default page size used by {@link listEvents} when `limit` is omitted.
+ */
+export const DEFAULT_EVENT_PAGE_LIMIT = 20;
+
+/**
+ * Maximum page size accepted by {@link listEvents}.
+ */
+export const MAX_EVENT_PAGE_LIMIT = 100;
+
+/**
+ * Options for {@link listEvents}.
+ *
+ * Extends the shared {@link PaginationOptions} contract so event queries use
+ * the same cursor semantics as every other SDK list operation.
+ */
+export interface ListEventsOptions extends PaginationOptions {
+  /**
+   * Optional topic filter. When provided, only events whose `topic[0]`
+   * matches one of the listed topic names are returned.
+   */
+  topics?: string[];
+}
+
+/**
+ * Validate and normalize a pagination cursor.
+ *
+ * Cursors produced by {@link listEvents} are opaque, base64-encoded JSON
+ * objects of the shape `{ offset: number }`. Callers must treat them as
+ * opaque strings and pass them back verbatim.
+ *
+ * @param cursor - The cursor supplied by the caller, if any.
+ * @returns The decoded offset, or `0` when no cursor was supplied.
+ * @throws If the cursor is malformed or encodes a negative/non-integer offset.
+ */
+export function decodeEventCursor(cursor?: string): number {
+  if (cursor === undefined || cursor === null || cursor === "") {
+    return 0;
+  }
+  if (typeof cursor !== "string") {
+    throw new Error("Invalid pagination cursor: expected a string");
+  }
+
+  let decoded: unknown;
+  try {
+    const json = Buffer.from(cursor, "base64").toString("utf8");
+    decoded = JSON.parse(json);
+  } catch {
+    throw new Error("Invalid pagination cursor: unable to decode");
+  }
+
+  if (
+    typeof decoded !== "object" ||
+    decoded === null ||
+    !("offset" in decoded) ||
+    typeof (decoded as { offset: unknown }).offset !== "number"
+  ) {
+    throw new Error("Invalid pagination cursor: missing offset");
+  }
+
+  const offset = (decoded as { offset: number }).offset;
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error(
+      "Invalid pagination cursor: offset must be a non-negative integer",
+    );
+  }
+
+  return offset;
+}
+
+/**
+ * Encode an offset into an opaque pagination cursor.
+ *
+ * @param offset - Non-negative integer offset into the result set.
+ * @returns An opaque cursor string.
+ */
+export function encodeEventCursor(offset: number): string {
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error("Cursor offset must be a non-negative integer");
+  }
+  return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64");
+}
+
+/**
+ * List decoded contract events with standardized cursor pagination.
+ *
+ * ### Behaviour
+ * - `limit` defaults to {@link DEFAULT_EVENT_PAGE_LIMIT} and is clamped to
+ *   {@link MAX_EVENT_PAGE_LIMIT}. Non-positive or non-integer limits throw.
+ * - `cursor` is an opaque token previously returned as `nextCursor`. Passing a
+ *   malformed cursor throws rather than silently restarting from offset 0.
+ * - Events are decoded with {@link decodeBearEvent}; undecodable events are
+ *   skipped so a single malformed log cannot break a page.
+ * - `nextCursor` is `null` when there are no further results.
+ *
+ * ### Authorization
+ * Event queries are read-only and require no signature or authorization from
+ * the caller. Soroban RPC event endpoints are public, so callers are
+ * responsible for filtering results to the accounts they care about; the SDK
+ * does not enforce per-account visibility on event listings.
+ *
+ * @param events - Raw event payloads (e.g. from `getEvents` RPC responses).
+ * @param options - Pagination and filtering options.
+ * @returns A {@link PageResult} of decoded {@link BearEvent} values.
+ * @throws If `limit` or `cursor` is invalid.
+ */
+export function listEvents(
+  events: EventPayload[],
+  options: ListEventsOptions = {},
+): PageResult<BearEvent> {
+  if (!Array.isArray(events)) {
+    throw new Error("listEvents expects an array of event payloads");
+  }
+
+  const limit = options.limit ?? DEFAULT_EVENT_PAGE_LIMIT;
+  if (!Number.isInteger(limit) || limit <= 0) {
+    throw new Error("Pagination limit must be a positive integer");
+  }
+  const effectiveLimit = Math.min(limit, MAX_EVENT_PAGE_LIMIT);
+
+  const offset = decodeEventCursor(options.cursor);
+
+  const topicFilter = options.topics;
+  const filtered =
+    topicFilter && topicFilter.length > 0
+      ? events.filter((event) => {
+          try {
+            return topicFilter.includes(getEventTopicName(event));
+          } catch {
+            return false;
+          }
+        })
+      : events;
+
+  const slice = filtered.slice(offset, offset + effectiveLimit);
+  const items: BearEvent[] = [];
+  for (const event of slice) {
+    try {
+      items.push(decodeBearEvent(event));
+    } catch {
+      /* skip undecodable events */
+    }
+  }
+
+  const nextOffset = offset + effectiveLimit;
+  const nextCursor =
+    nextOffset < filtered.length ? encodeEventCursor(nextOffset) : null;
+
+  return {
+    items,
+    nextCursor,
+    hasMore: nextCursor !== null,
+  };
 }

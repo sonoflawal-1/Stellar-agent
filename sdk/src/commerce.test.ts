@@ -782,3 +782,230 @@ test("simulate.submit and simulate.complete validate arguments before simulating
 
   client.disconnect();
 });
+
+// ---------------------------------------------------------------------------
+// #1108 — standardized typed pagination cursors
+// ---------------------------------------------------------------------------
+
+test("listJobsPage returns a typed page with an empty cursor on the last page", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).jobCount = async () => 3n;
+  (client as any).getJob = async (id: bigint) => ({
+    id,
+    client: "GABC",
+    provider: "GDEF",
+    evaluator: "GHIJ",
+    token: "CTOKEN",
+    budget: 1_000n,
+    status: "Funded",
+    description: "test",
+    deliverable: "",
+    funded_at: 0n,
+    created_at: 0n,
+    updated_at: 0n,
+  });
+
+  const page = await client.listJobsPage({ cursor: "1", limit: 2 });
+  assert.equal(page.items.length, 2);
+  assert.deepEqual(
+    page.items.map((j) => j.id),
+    [1n, 2n],
+  );
+  assert.equal(page.nextCursor, "3");
+
+  const lastPage = await client.listJobsPage({ cursor: page.nextCursor, limit: 2 });
+  assert.equal(lastPage.items.length, 1);
+  assert.equal(lastPage.items[0].id, 3n);
+  assert.equal(lastPage.nextCursor, null);
+
+  client.disconnect();
+});
+
+test("listJobsPage returns an empty page when there are no jobs", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).jobCount = async () => 0n;
+
+  const page = await client.listJobsPage();
+  assert.deepEqual(page.items, []);
+  assert.equal(page.nextCursor, null);
+
+  client.disconnect();
+});
+
+test("listJobsPage rejects an invalid cursor before touching the network", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  let touched = false;
+  (client as any).jobCount = async () => {
+    touched = true;
+    return 1n;
+  };
+
+  await assert.rejects(client.listJobsPage({ cursor: "not-a-cursor" }), /invalid cursor/i);
+  await assert.rejects(client.listJobsPage({ cursor: "0" }), /invalid cursor/i);
+  await assert.rejects(client.listJobsPage({ cursor: "-5" }), /invalid cursor/i);
+  assert.equal(touched, false);
+
+  client.disconnect();
+});
+
+test("listJobsPage rejects a non-positive or oversized limit", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  await assert.rejects(client.listJobsPage({ limit: 0 }), /limit/i);
+  await assert.rejects(client.listJobsPage({ limit: -1 }), /limit/i);
+  await assert.rejects(client.listJobsPage({ limit: 1_000 }), /limit/i);
+
+  client.disconnect();
+});
+
+test("listJobsPage surfaces authorization failures from the contract", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).jobCount = async () => 1n;
+  (client as any).getJob = async () => {
+    throw new ContractError(KnownContractErrorCode.Unauthorized, TESTNET.contractId);
+  };
+
+  await assert.rejects(client.listJobsPage(), (err: unknown) => {
+    assert.ok(err instanceof ContractError);
+    assert.equal(err.code, KnownContractErrorCode.Unauthorized);
+    return true;
+  });
+
+  client.disconnect();
+});
+
+// ---------------------------------------------------------------------------
+// #1109 — transaction resource-budget estimator
+// ---------------------------------------------------------------------------
+
+test("estimateResourceBudget applies the default safety margin to simulation results", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).simulateDryRun = async () => ({
+    minResourceFee: "1000",
+    transactionData: {} as any,
+    result: { retval: nativeToScVal(1n, { type: "u64" }) },
+    events: [],
+  });
+
+  const estimate = await client.estimateResourceBudget(
+    Keypair.random(),
+    Keypair.random().publicKey(),
+    Keypair.random().publicKey(),
+    TESTNET.usdcToken,
+    1_000n,
+    "estimate",
+  );
+
+  assert.equal(estimate.minResourceFee, "1000");
+  assert.equal(estimate.safetyMarginBps, 2_000);
+  assert.equal(estimate.estimatedFee, "1200");
+
+  client.disconnect();
+});
+
+test("estimateResourceBudget honours a custom safety margin", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).simulateDryRun = async () => ({
+    minResourceFee: "2500",
+    transactionData: {} as any,
+    result: { retval: nativeToScVal(1n, { type: "u64" }) },
+    events: [],
+  });
+
+  const estimate = await client.estimateResourceBudget(
+    Keypair.random(),
+    Keypair.random().publicKey(),
+    Keypair.random().publicKey(),
+    TESTNET.usdcToken,
+    1_000n,
+    "estimate",
+    { safetyMarginBps: 500 },
+  );
+
+  assert.equal(estimate.safetyMarginBps, 500);
+  assert.equal(estimate.estimatedFee, "2625");
+
+  client.disconnect();
+});
+
+test("estimateResourceBudget rejects an out-of-range safety margin", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  const args = [
+    Keypair.random(),
+    Keypair.random().publicKey(),
+    Keypair.random().publicKey(),
+    TESTNET.usdcToken,
+    1_000n,
+    "estimate",
+  ] as const;
+
+  await assert.rejects(
+    client.estimateResourceBudget(...args, { safetyMarginBps: -1 }),
+    /safetyMarginBps/i,
+  );
+  await assert.rejects(
+    client.estimateResourceBudget(...args, { safetyMarginBps: 10_001 }),
+    /safetyMarginBps/i,
+  );
+
+  client.disconnect();
+});
+
+test("estimateResourceBudget propagates simulation failures as typed errors", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).simulateDryRun = async () => {
+    throw new SimulationError("simulation failed", { error: "HostError" }, "AAAA...");
+  };
+
+  await assert.rejects(
+    client.estimateResourceBudget(
+      Keypair.random(),
+      Keypair.random().publicKey(),
+      Keypair.random().publicKey(),
+      TESTNET.usdcToken,
+      1_000n,
+      "estimate",
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof SimulationError);
+      return true;
+    },
+  );
+
+  client.disconnect();
+});

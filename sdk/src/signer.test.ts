@@ -4,6 +4,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import {
   AwsKmsSigner,
   VaultSigner,
+  assertSignerCapabilities,
   createKeypairFromSecret,
   generateRandomKeypair,
   isValidSecretKey,
@@ -220,4 +221,256 @@ test("Remote signers expose a Stellar-compatible publicKey and sign interface", 
     assert.equal(typeof signer.sign, "function");
     assert.equal(signer.publicKey(), kp.publicKey());
   }
+});
+
+test("AwsKmsSigner advertises its signing capabilities", () => {
+  const kp = Keypair.random();
+  const signer = new AwsKmsSigner({
+    keyId: "mock-key",
+    publicKey: kp.publicKey(),
+    client: createMockKmsClient(kp) as any,
+  });
+
+  const capabilities = signer.capabilities();
+  assert.equal(typeof capabilities, "object");
+  assert.equal(capabilities.algorithm, "ed25519");
+  assert.equal(capabilities.signing, true);
+  assert.equal(capabilities.remote, true);
+  assert.equal(capabilities.deterministic, true);
+  assert.equal(capabilities.supportsMessageSigning, true);
+  assert.equal(capabilities.supportsTransactionSigning, true);
+  assert.equal(capabilities.supportsFeeBumpSigning, true);
+});
+
+test("VaultSigner advertises its signing capabilities", () => {
+  const kp = Keypair.random();
+  const signer = new VaultSigner({
+    keyName: "agent-key",
+    publicKey: kp.publicKey(),
+    client: createMockVaultClient(kp) as any,
+  });
+
+  const capabilities = signer.capabilities();
+  assert.equal(typeof capabilities, "object");
+  assert.equal(capabilities.algorithm, "ed25519");
+  assert.equal(capabilities.signing, true);
+  assert.equal(capabilities.remote, true);
+  assert.equal(capabilities.deterministic, true);
+  assert.equal(capabilities.supportsMessageSigning, true);
+  assert.equal(capabilities.supportsTransactionSigning, true);
+  assert.equal(capabilities.supportsFeeBumpSigning, true);
+});
+
+test("assertSignerCapabilities passes when the signer supports all required capabilities", () => {
+  const kp = Keypair.random();
+  const signer = new AwsKmsSigner({
+    keyId: "mock-key",
+    publicKey: kp.publicKey(),
+    client: createMockKmsClient(kp) as any,
+  });
+
+  assert.doesNotThrow(() =>
+    assertSignerCapabilities(signer, {
+      algorithm: "ed25519",
+      signing: true,
+      supportsTransactionSigning: true,
+    }),
+  );
+});
+
+test("assertSignerCapabilities fails early with a typed error when a capability is missing", () => {
+  const kp = Keypair.random();
+  const signer = new AwsKmsSigner({
+    keyId: "mock-key",
+    publicKey: kp.publicKey(),
+    client: createMockKmsClient(kp) as any,
+  });
+
+  assert.throws(
+    () => assertSignerCapabilities(signer, { supportsFeeBumpSigning: true, supportsHardwareBacking: true }),
+    (err: Error & { code?: string; missing?: string[] }) => {
+      assert.equal(err.name, "SignerCapabilityError");
+      assert.equal(err.code, "SIGNER_CAPABILITY_UNSUPPORTED");
+      assert.deepEqual(err.missing, ["supportsHardwareBacking"]);
+      assert.match(err.message, /supportsHardwareBacking/);
+      return true;
+    },
+  );
+});
+
+test("assertSignerCapabilities reports every missing capability, not just the first", () => {
+  const kp = Keypair.random();
+  const signer = new VaultSigner({
+    keyName: "agent-key",
+    publicKey: kp.publicKey(),
+    client: createMockVaultClient(kp) as any,
+  });
+
+  assert.throws(
+    () =>
+      assertSignerCapabilities(signer, {
+        supportsHardwareBacking: true,
+        supportsMultiSig: true,
+        supportsFeeBumpSigning: true,
+      }),
+    (err: Error & { missing?: string[] }) => {
+      assert.equal(err.name, "SignerCapabilityError");
+      assert.deepEqual(err.missing, ["supportsHardwareBacking", "supportsMultiSig"]);
+      return true;
+    },
+  );
+});
+
+test("assertSignerCapabilities rejects a signer that advertises partial support", () => {
+  const partialSigner = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => Buffer.alloc(64),
+    capabilities: () => ({
+      algorithm: "ed25519",
+      signing: true,
+      remote: false,
+      deterministic: false,
+      supportsMessageSigning: true,
+      supportsTransactionSigning: false,
+      supportsFeeBumpSigning: false,
+    }),
+  };
+
+  assert.throws(
+    () => assertSignerCapabilities(partialSigner as any, { supportsTransactionSigning: true }),
+    (err: Error & { code?: string; missing?: string[] }) => {
+      assert.equal(err.name, "SignerCapabilityError");
+      assert.equal(err.code, "SIGNER_CAPABILITY_UNSUPPORTED");
+      assert.deepEqual(err.missing, ["supportsTransactionSigning"]);
+      return true;
+    },
+  );
+});
+
+test("assertSignerCapabilities rejects a signer advertising a mismatched algorithm", () => {
+  const secpSigner = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => Buffer.alloc(64),
+    capabilities: () => ({
+      algorithm: "secp256k1",
+      signing: true,
+      remote: false,
+      deterministic: true,
+      supportsMessageSigning: true,
+      supportsTransactionSigning: true,
+      supportsFeeBumpSigning: true,
+    }),
+  };
+
+  assert.throws(
+    () => assertSignerCapabilities(secpSigner as any, { algorithm: "ed25519" }),
+    (err: Error & { code?: string; missing?: string[] }) => {
+      assert.equal(err.name, "SignerCapabilityError");
+      assert.equal(err.code, "SIGNER_CAPABILITY_UNSUPPORTED");
+      assert.deepEqual(err.missing, ["algorithm"]);
+      return true;
+    },
+  );
+});
+
+test("assertSignerCapabilities accepts duck-typed signers that expose capabilities", () => {
+  const duckSigner = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => Buffer.alloc(64),
+    capabilities: () => ({
+      algorithm: "ed25519",
+      signing: true,
+      remote: true,
+      deterministic: true,
+      supportsMessageSigning: true,
+      supportsTransactionSigning: true,
+      supportsFeeBumpSigning: true,
+    }),
+  };
+
+  assert.doesNotThrow(() =>
+    assertSignerCapabilities(duckSigner as any, {
+      algorithm: "ed25519",
+      supportsTransactionSigning: true,
+    }),
+  );
+});
+
+test("assertSignerCapabilities rejects unknown signers that do not expose capabilities", () => {
+  const legacySigner = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => Buffer.alloc(64),
+  };
+
+  assert.throws(
+    () => assertSignerCapabilities(legacySigner as any, { supportsTransactionSigning: true }),
+    (err: Error & { code?: string }) => {
+      assert.equal(err.name, "SignerCapabilityError");
+      assert.equal(err.code, "SIGNER_CAPABILITIES_UNAVAILABLE");
+      assert.match(err.message, /capabilit/i);
+      return true;
+    },
+  );
+});
+
+test("assertSignerCapabilities rejects a signer whose capabilities() returns a non-object", () => {
+  const brokenSigner = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => Buffer.alloc(64),
+    capabilities: () => undefined as any,
+  };
+
+  assert.throws(
+    () => assertSignerCapabilities(brokenSigner as any, { signing: true }),
+    (err: Error & { code?: string }) => {
+      assert.equal(err.name, "SignerCapabilityError");
+      assert.equal(err.code, "SIGNER_CAPABILITIES_UNAVAILABLE");
+      return true;
+    },
+  );
+});
+
+test("assertSignerCapabilities rejects a null or undefined signer", () => {
+  for (const bad of [null, undefined]) {
+    assert.throws(
+      () => assertSignerCapabilities(bad as any, { signing: true }),
+      (err: Error & { code?: string }) => {
+        assert.equal(err.name, "SignerCapabilityError");
+        assert.equal(err.code, "SIGNER_CAPABILITIES_UNAVAILABLE");
+        return true;
+      },
+    );
+  }
+});
+
+test("assertSignerCapabilities succeeds when no capabilities are required", () => {
+  const legacySigner = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => Buffer.alloc(64),
+  };
+
+  assert.doesNotThrow(() => assertSignerCapabilities(legacySigner as any, {}));
+});
+
+test("assertSignerCapabilities does not invoke sign() when a capability check fails", async () => {
+  let signCalls = 0;
+  const signer = {
+    publicKey: () => Keypair.random().publicKey(),
+    sign: async () => {
+      signCalls += 1;
+      return Buffer.alloc(64);
+    },
+    capabilities: () => ({
+      algorithm: "ed25519",
+      signing: true,
+      remote: false,
+      deterministic: true,
+      supportsMessageSigning: true,
+      supportsTransactionSigning: false,
+      supportsFeeBumpSigning: false,
+    }),
+  };
+
+  assert.throws(() => assertSignerCapabilities(signer as any, { supportsFeeBumpSigning: true }));
+  assert.equal(signCalls, 0);
 });

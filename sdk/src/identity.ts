@@ -15,6 +15,8 @@ import { BaseClient } from "./baseClient.js";
 import type { Signer } from "./signer.js";
 import { signerPublicKey, toSigner } from "./signer.js";
 import { isValidMetadataUri } from "./format.js";
+import type { PageResult, PaginationOptions } from "./pagination.js";
+import { normalizePagination, paginateItems } from "./pagination.js";
 
 /**
  * Typed client for the `agent_identity` Soroban contract.
@@ -266,30 +268,56 @@ export class IdentityClient extends BaseClient {
   }
 
   /**
-   * List all registered agents by scanning sequential IDs up to `maxId`.
+   * List registered agents by scanning sequential IDs, with cursor pagination.
    *
    * Iterates IDs from 1 to `maxId` (inclusive), skipping any gaps where an
    * agent is not found. This is a best-effort scan — agents deregistered mid-scan
    * will simply be absent from results.
    *
-   * @param maxId - The highest agent ID to check. Default: `200n`.
-   *                Increase for large registries; decrease to reduce RPC calls.
-   * @returns An array of {@link Agent} records for all agents found in the range.
+   * **Authorization:** public — no signer is required; any caller may read the
+   * registry. Results only include agents that are currently registered.
+   *
+   * **Pagination:** `opts.cursor` is the opaque cursor returned as `nextCursor`
+   * by a previous call (the last scanned agent ID, as a decimal string). It must
+   * be a non-negative integer string; invalid cursors throw. `opts.limit`
+   * defaults to 50 and must be between 1 and 200 (inclusive); out-of-range
+   * limits throw. `nextCursor` is `null` when the scan has reached `maxId`.
+   *
+   * @param opts - Pagination options (`cursor`, `limit`) plus optional `maxId`
+   *               (highest agent ID to check, default `200n`).
+   * @returns A {@link PageResult} of {@link Agent} records plus `nextCursor`.
+   * @throws {Error} If `cursor` is malformed or `limit` is out of range.
    *
    * @example
    * ```typescript
-   * const agents = await identity.listAgents(500n);
-   * console.log(`Found ${agents.length} registered agents`);
+   * const page = await identity.listAgents({ limit: 25, maxId: 500n });
+   * console.log(`Found ${page.items.length} agents, next: ${page.nextCursor}`);
    * ```
    */
-  async listAgents(maxId = 200n): Promise<Agent[]> {
+  async listAgents(
+    opts: PaginationOptions & { maxId?: bigint } = {},
+  ): Promise<PageResult<Agent>> {
+    const { cursor, limit } = normalizePagination(opts);
+    const maxId = opts.maxId ?? 200n;
+    if (maxId < 0n) {
+      throw new Error(`invalid maxId: ${maxId}`);
+    }
+    const startId = cursor === null ? 1n : BigInt(cursor) + 1n;
     const agents: Agent[] = [];
-    for (let id = 1n; id <= maxId; id++) {
+    let lastScanned: bigint | null = null;
+    let hasMore = false;
+    for (let id = startId; id <= maxId; id++) {
+      if (agents.length >= limit) {
+        hasMore = true;
+        break;
+      }
+      lastScanned = id;
       const agent = await this.getAgent(id);
       if (!agent) continue;
       agents.push(agent);
     }
-    return agents;
+    const nextCursor = hasMore && lastScanned !== null ? lastScanned.toString() : null;
+    return { items: agents, nextCursor };
   }
 
   async registeredCount(): Promise<number> {
@@ -304,6 +332,9 @@ export class IdentityClient extends BaseClient {
    * capabilities (e.g. `"code-review"`, `"translation"`) that buyers and the
    * dashboard can display. Returns an empty array when the agent has no badges
    * or does not exist, so callers can safely iterate without null checks.
+   *
+   * **Authorization:** public — no signer is required; badge lists are readable
+   * by anyone.
    *
    * @param agentId - The agent's unique on-chain identifier.
    * @returns An array of badge identifier strings, in contract-stored order.
@@ -322,6 +353,38 @@ export class IdentityClient extends BaseClient {
       if (native == null) return [];
       return (native as unknown[]).map((b) => String(b));
     });
+  }
+
+  /**
+   * List the capability badges attached to an agent with cursor pagination.
+   *
+   * **Authorization:** public — no signer is required; badge lists are readable
+   * by anyone.
+   *
+   * **Pagination:** `opts.cursor` is the opaque cursor returned as `nextCursor`
+   * by a previous call (a zero-based offset as a decimal string). It must be a
+   * non-negative integer string; invalid cursors throw. `opts.limit` defaults to
+   * 50 and must be between 1 and 200 (inclusive); out-of-range limits throw.
+   * `nextCursor` is `null` when there are no further badges.
+   *
+   * @param agentId - The agent's unique on-chain identifier.
+   * @param opts - Pagination options (`cursor`, `limit`).
+   * @returns A {@link PageResult} of badge identifier strings.
+   * @throws {Error} If `cursor` is malformed, `limit` is out of range, or on RPC failure.
+   *
+   * @example
+   * ```typescript
+   * const page = await identity.listBadges(42n, { limit: 10 });
+   * console.log(page.items, page.nextCursor);
+   * ```
+   */
+  async listBadges(
+    agentId: bigint,
+    opts: PaginationOptions = {},
+  ): Promise<PageResult<string>> {
+    const { cursor, limit } = normalizePagination(opts);
+    const badges = await this.getBadges(agentId);
+    return paginateItems(badges, cursor, limit);
   }
 
   // -------------------------------------------------------------------------
@@ -384,6 +447,9 @@ export class IdentityClient extends BaseClient {
    *
    * Returns `null` if no delegate is stored or if the record has expired.
    *
+   * **Authorization:** public — delegate records are readable by anyone; the
+   * record itself carries the expiry and permission bitmask.
+   *
    * @param agentId         - On-chain agent ID.
    * @param delegateAddress - Stellar address of the delegate to look up.
    * @returns The {@link DelegateInfo} record if found and non-expired, else `null`.
@@ -406,12 +472,61 @@ export class IdentityClient extends BaseClient {
   }
 
   /**
+   * List all delegates for an agent with cursor pagination.
+   *
+   * **Authorization:** public — delegate records are readable by anyone.
+   *
+   * **Pagination:** `opts.cursor` is the opaque cursor returned as `nextCursor`
+   * by a previous call (a zero-based offset as a decimal string). It must be a
+   * non-negative integer string; invalid cursors throw. `opts.limit` defaults to
+   * 50 and must be between 1 and 200 (inclusive); out-of-range limits throw.
+   * `nextCursor` is `null` when there are no further delegates.
+   *
+   * @param agentId - On-chain agent ID.
+   * @param opts - Pagination options (`cursor`, `limit`).
+   * @returns A {@link PageResult} of {@link DelegateInfo} records.
+   * @throws {Error} If `cursor` is malformed, `limit` is out of range, or on RPC failure.
+   *
+   * @example
+   * ```typescript
+   * const page = await identity.listDelegates(42n, { limit: 20 });
+   * console.log(page.items, page.nextCursor);
+   * ```
+   */
+  async listDelegates(
+    agentId: bigint,
+    opts: PaginationOptions = {},
+  ): Promise<PageResult<DelegateInfo>> {
+    const { cursor, limit } = normalizePagination(opts);
+    const op = this.contract.call(
+      "get_delegates",
+      nativeToScVal(agentId, { type: "u64" }),
+    );
+    const delegates = await this.simulate(op, (v) => {
+      const native = scValToNative(v);
+      if (native == null) return [] as DelegateInfo[];
+      return (native as unknown[]).map((d) => {
+        const rec = d as Record<string, unknown>;
+        return {
+          delegateAddress: String(rec.delegate_address),
+          validUntil: BigInt(rec.valid_until as string | number | bigint),
+          permissions: Number(rec.permissions),
+        } as DelegateInfo;
+      });
+    });
+    return paginateItems(delegates, cursor, limit);
+  }
+
+  /**
    * Verify whether `callerAddress` is authorised to act on behalf of `agentId`
    * with `requiredPermission` (#696).
    *
    * Returns `true` if the caller is the agent owner or a non-expired delegate
    * with the required permission bit set. Returns `false` if the check fails
    * (rather than throwing), making it easy to use in conditional guards.
+   *
+   * **Authorization:** public simulation — no signer is required to run the
+   * check, but the result reflects the contract's owner/delegate rules.
    *
    * Note: this is a *simulation* — it does not consume gas or modify state.
    *

@@ -155,3 +155,44 @@ export {
   type FacilitatorCapabilities,
   type FacilitatorCapability,
 } from "./paymentCapabilities.js";
+
+// #1108 — standardized typed pagination cursors and page results
+export {
+  encodeCursor,
+  decodeCursor,
+  normalizePageResult,
+  type Cursor,
+  type PageResult,
+  type PaginationOptions,
+} from "./pagination.js";
+
+// #1109 — transaction resource-budget estimator with configurable safety margins
+export {
+  estimateTransactionResources,
+  assertResourceBudget,
+  DEFAULT_RESOURCE_SAFETY_MARGIN,
+  type ResourceEstimate,
+  type ResourceBudgetOptions,
+  type ResourceBudgetResult,
+} from "./resourceBudget.js";
+
+// #1110 — signer capability discovery and early failure on unsupported features
+export {
+  getSignerCapabilities,
+  assertSignerCapabilities,
+  SignerCapabilityError,
+  type SignerCapability,
+  type SignerCapabilities,
+  type RequiredSignerCapabilities,
+} from "./signerCapabilities.js";
+
+// #1111 — custom RPC headers and request middleware for hosted providers
+export {
+  createHeaderMiddleware,
+  composeRpcMiddleware,
+  type RpcHeaderValue,
+  type RpcHeaders,
+  type RpcRequestContext,
+  type RpcMiddleware,
+  type RpcMiddlewareOptions,
+} from "./rpcMiddleware.js";

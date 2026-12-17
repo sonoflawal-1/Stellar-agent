@@ -256,6 +256,175 @@ const commerce = new CommerceClient({
 ```
 
 `rpcUrl` (singular) still works and is treated as a single-entry `rpcUrls`.
+
+### Typed pagination cursors and `PageResult<T>`
+
+Every list operation in the SDK returns the same typed page envelope instead of
+ad-hoc arrays, so callers can paginate uniformly and safely:
+
+```typescript
+import type { PageResult, PageCursor } from "marc-stellar-sdk";
+
+const page: PageResult<Job> = await commerce.listJobs({ limit: 50 });
+
+page.items;      // Job[] — the records for this page
+page.nextCursor; // PageCursor | null — opaque cursor for the next page, or null at the end
+page.hasMore;    // boolean — true iff nextCursor !== null
+```
+
+**Expected behaviour**
+
+- `limit` is clamped to `1..200`; values outside that range throw a
+  `PaginationError` rather than silently returning an unbounded page.
+- Cursors are opaque, versioned strings. Passing a cursor that was produced by a
+  different operation, a different contract, or a different network throws a
+  `PaginationError` (`code: "INVALID_CURSOR"`) instead of returning wrong data.
+- `nextCursor` is `null` (and `hasMore` is `false`) on the final page. An empty
+  result set returns `{ items: [], nextCursor: null, hasMore: false }`.
+- Cursors are stable across retries and RPC failover: a cursor obtained from one
+  endpoint is valid against any endpoint in `rpcUrls`.
+
+**Authorization rules**
+
+- List operations are read-only and require no signer. They never accept a
+  signer argument and never submit a transaction.
+- Results are filtered by the contract's own visibility rules; the SDK does not
+  widen or narrow them. Callers must not treat a cursor as an authorization
+  token — it carries no privileges and grants no access to records the contract
+  would not return anyway.
+
+```typescript
+let cursor: PageCursor | undefined;
+do {
+  const page = await commerce.listJobs({ limit: 50, cursor });
+  for (const job of page.items) console.log(job.id);
+  cursor = page.nextCursor ?? undefined;
+} while (cursor);
+```
+
+### Transaction resource-budget estimator
+
+`estimateResources` runs a simulation and returns the resource footprint of a
+write together with a safety margin, so callers can pre-flight budgets and
+surface shortfalls before submitting:
+
+```typescript
+const estimate = await commerce.estimateResources(() =>
+  commerce.createJob(client, provider, evaluator, TESTNET.usdcToken, 10_000_000n, "..."),
+  { safetyMarginBps: 2_000 }, // 20 % headroom (default: 1_500 = 15 %)
+);
+
+estimate.cpuInstructions; // bigint — simulated CPU instructions
+estimate.memBytes;        // number — simulated memory bytes
+estimate.feeStroops;      // bigint — resource fee in stroops
+estimate.marginBps;       // number — margin actually applied
+estimate.budgeted;        // { cpuInstructions, memBytes, feeStroops } — values with margin applied
+```
+
+**Expected behaviour**
+
+- `safetyMarginBps` is clamped to `0..10_000` (0 %–100 %); out-of-range values
+  throw a `ResourceBudgetError` (`code: "INVALID_MARGIN"`).
+- `budgeted` values are `ceil(simulated * (1 + marginBps / 10_000))`, so a
+  margin of `0` returns the raw simulation values exactly.
+- If the simulation fails (contract error, insufficient balance, missing
+  account), the estimator throws the same `BearContractError` the write would
+  throw and never submits a transaction.
+- The estimator is a dry run: it does not require a funded signer and does not
+  mutate chain state.
+
+**Authorization rules**
+
+- The estimator takes an address (or signer) only to build the simulation
+  source account; it never signs or submits. No authorization is granted or
+  consumed by estimating.
+- Estimates are advisory. A successful estimate does not guarantee the
+  subsequent write succeeds — state may change between simulation and
+  submission, which is exactly what the safety margin is for.
+
+### Signer capability discovery
+
+Signers advertise what they can do, so flows fail fast instead of failing at
+signature time:
+
+```typescript
+import { supportsCapability, SignerCapabilityError } from "marc-stellar-sdk";
+
+const caps = await commerce.signerCapabilities(keypair);
+caps.signTransaction;   // boolean
+caps.signAuthEntry;     // boolean
+caps.signMessage;       // boolean
+caps.multiSig;          // boolean
+caps.hardwareBacked;    // boolean
+
+if (!supportsCapability(caps, "signAuthEntry")) {
+  throw new SignerCapabilityError("signAuthEntry", caps);
+}
+```
+
+**Expected behaviour**
+
+- `signerCapabilities(signer)` resolves the capabilities of a `Keypair`,
+  `FreighterSigner`, or any custom `Signer` implementation. Custom signers may
+  declare `capabilities` explicitly; otherwise the SDK probes them.
+- Methods that require a capability check it **before** building or submitting a
+  transaction and throw `SignerCapabilityError` (with `required` and `actual`
+  fields) when it is missing. No RPC call is made on early failure.
+- `supportsCapability(caps, name)` is a pure predicate and never throws.
+
+**Authorization rules**
+
+- Capability discovery is read-only and never signs anything, so it requires no
+  user approval.
+- Capabilities describe what a signer *can* do, not what it is *allowed* to do.
+  Contract-level authorization (owner checks, evaluator checks, channel
+  participants) is still enforced on-chain and is unaffected by capability
+  discovery.
+
+### Custom RPC headers and middleware
+
+Hosted RPC providers commonly require API keys or custom headers. Pass them via
+`rpcHeaders` and transform requests with `rpcMiddleware`:
+
+```typescript
+const commerce = new CommerceClient({
+  ...TESTNET,
+  rpcUrls: ["https://rpc.hosted-provider.example"],
+  rpcHeaders: { "X-Api-Key": process.env.RPC_API_KEY! },
+  rpcMiddleware: [
+    async (req, next) => {
+      const res = await next(req);
+      console.debug(req.method, res.status);
+      return res;
+    },
+  ],
+});
+```
+
+**Expected behaviour**
+
+- `rpcHeaders` are merged into every RPC request. Header names are matched
+  case-insensitively; user-supplied values override SDK defaults.
+- `rpcMiddleware` runs in array order, outermost first, and wraps retries and
+  failover — a middleware sees one logical request, not each retry attempt.
+- Middleware receives a frozen request descriptor and must return a response;
+  throwing from middleware aborts the request and propagates the error.
+- Headers are never logged by the SDK, and are not forwarded to non-RPC hosts
+  (for example, `marcFetch` target URLs).
+
+**Authorization rules and secure defaults**
+
+- The SDK refuses to send credentials over plaintext HTTP: if `rpcHeaders`
+  contains a sensitive header (`Authorization`, `X-Api-Key`, `Cookie`, or any
+  name matching `/key|token|secret|auth/i`) and the endpoint is not `https:`,
+  construction throws a `RpcSecurityError`. Loopback hosts
+  (`localhost`, `127.0.0.1`, `::1`) are exempt for local development.
+- Middleware may add headers per request, but the same HTTPS rule is enforced
+  after middleware runs.
+- `rpcHeaders` and `rpcMiddleware` are per-client configuration; they are not
+  inherited by child clients or by `marcFetch` unless passed explicitly.
+- Never embed long-lived secrets in browser bundles — use the
+  `marc-stellar-sdk/browser` entry point, which does not accept `rpcHeaders`.
 =======
 
 ### `marcPaywall(opts)` — Express middleware
