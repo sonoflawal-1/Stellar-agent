@@ -1135,6 +1135,295 @@ fn cancel_panics_with_job_not_found_for_unknown_id() {
     client.cancel(&buyer, &9999u64);
 }
 
+// ===========================================================================
+// Issue #938 — approve_job() tests
+// ===========================================================================
+//
+// approve_job() drives fee-splitting and multi-evaluator thresholds — the
+// most value-sensitive path in the contract. The tests below cover every
+// panic_with_error! / panic! branch reachable from that function, assert
+// token balances before and after settlement, and verify the emitted events.
+
+/// approve_job() on a standard (non-multi-eval) job must panic because there
+/// is no quorum record stored for it.
+#[test]
+#[should_panic(expected = "job does not require multi-evaluator approval")]
+fn approve_job_panics_on_non_multi_eval_job() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    // Standard single-evaluator job — no quorum record is written.
+    let id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+
+    // approve_job must panic because there is no JobEvaluators record.
+    client.approve_job(&buyer, &id);
+}
+
+/// approve_job() must reject InvalidStatus (#4) when the job is still Funded
+/// (provider has not submitted yet).
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn approve_job_panics_when_job_not_submitted() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let evaluator = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.set_multi_eval_threshold(&admin, &0i128);
+    let id = client.create_job_multi_eval(
+        &buyer,
+        &seller,
+        &soroban_sdk::vec![&env, evaluator.clone()],
+        &1u32,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+
+    // Job is still Funded — InvalidStatus (#4) must fire before the quorum check.
+    client.approve_job(&evaluator, &id);
+}
+
+/// approve_job() must reject a caller who is not in the evaluators list.
+#[test]
+#[should_panic(expected = "not an assigned evaluator")]
+fn approve_job_panics_for_non_evaluator() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let evaluator = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.set_multi_eval_threshold(&admin, &0i128);
+    let id = client.create_job_multi_eval(
+        &buyer,
+        &seller,
+        &soroban_sdk::vec![&env, evaluator],
+        &1u32,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+
+    // outsider is not in the evaluators list.
+    client.approve_job(&outsider, &id);
+}
+
+/// An evaluator who calls approve_job() twice must be rejected on the second
+/// call — double counting is not allowed.
+#[test]
+#[should_panic(expected = "evaluator already approved")]
+fn approve_job_panics_on_double_approval() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let eval1 = Address::generate(&env);
+    let eval2 = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.set_multi_eval_threshold(&admin, &0i128);
+    let id = client.create_job_multi_eval(
+        &buyer,
+        &seller,
+        &soroban_sdk::vec![&env, eval1.clone(), eval2],
+        &2u32, // threshold == 2 so the first approval does not settle
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+
+    client.approve_job(&eval1, &id); // first approval — ok
+    client.approve_job(&eval1, &id); // duplicate — must panic
+}
+
+/// When the accumulated weight is below the threshold, approve_job() returns
+/// the current weight without paying out and the job stays Submitted.
+#[test]
+fn approve_job_below_threshold_does_not_settle() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let eval1 = Address::generate(&env);
+    let eval2 = Address::generate(&env);
+    let (token_addr, token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.set_multi_eval_threshold(&admin, &0i128);
+    let id = client.create_job_multi_eval(
+        &buyer,
+        &seller,
+        &soroban_sdk::vec![&env, eval1.clone(), eval2],
+        &2u32, // need both evaluators
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+
+    // Escrow intact before any approval.
+    assert_eq!(token.balance(&client.address), 100_000);
+    assert_eq!(token.balance(&seller), 0);
+
+    // First approval — weight accumulates to 1, threshold is 2: no settlement.
+    let weight = client.approve_job(&eval1, &id);
+    assert_eq!(weight, 1);
+
+    let job = client.get_job(&id).unwrap();
+    assert_eq!(job.status, JobStatus::Submitted);
+    assert_eq!(token.balance(&client.address), 100_000);
+    assert_eq!(token.balance(&seller), 0);
+}
+
+/// When the last approval pushes accumulated_weight to the threshold the job
+/// settles immediately: provider gets payout, treasury gets fee, contract
+/// holds nothing, job status is Completed, and JobCompleted is the last event.
+#[test]
+fn approve_job_at_threshold_settles_and_splits_payout() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let eval1 = Address::generate(&env);
+    let eval2 = Address::generate(&env);
+    let (token_addr, token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.set_multi_eval_threshold(&admin, &0i128);
+    let id = client.create_job_multi_eval(
+        &buyer,
+        &seller,
+        &soroban_sdk::vec![&env, eval1.clone(), eval2.clone()],
+        &2u32,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+
+    // Balances before settlement.
+    assert_eq!(token.balance(&client.address), 100_000);
+    assert_eq!(token.balance(&seller), 0);
+    assert_eq!(token.balance(&treasury), 0);
+
+    client.approve_job(&eval1, &id); // first — no settlement yet
+    let weight = client.approve_job(&eval2, &id); // second — triggers settlement
+    assert_eq!(weight, 2);
+
+    // Job Completed; escrow fully drained.
+    let job = client.get_job(&id).unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(token.balance(&client.address), 0);
+
+    // Default fee is 1% (100 bps): payout = 99_000, fee = 1_000.
+    assert_eq!(token.balance(&seller), 99_000);
+    assert_eq!(token.balance(&treasury), 1_000);
+
+    // Verify the last emitted event is JobCompleted with correct payload.
+    let expected_event = JobCompleted {
+        version: EVENT_VERSION,
+        evaluator: eval2.clone(),
+        job_id: id,
+        provider: seller.clone(),
+        payout: 99_000,
+        fee: 1_000,
+        timestamp: env.ledger().timestamp(),
+    };
+    let all_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(
+        all_events.events().last().unwrap().clone(),
+        expected_event.to_xdr(&env, &client.address),
+    );
+}
+
+/// approve_job() also works on a Disputed job: once quorum is reached the
+/// job settles the same way as from Submitted.
+#[test]
+fn approve_job_settles_disputed_job_when_quorum_reached() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let eval1 = Address::generate(&env);
+    let (token_addr, token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.set_multi_eval_threshold(&admin, &0i128);
+    let id = client.create_job_multi_eval(
+        &buyer,
+        &seller,
+        &soroban_sdk::vec![&env, eval1.clone()],
+        &1u32,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+    client.dispute(&buyer, &id); // buyer opens dispute
+
+    let job = client.get_job(&id).unwrap();
+    assert_eq!(job.status, JobStatus::Disputed);
+
+    // Approval from Disputed state must trigger settlement.
+    let weight = client.approve_job(&eval1, &id);
+    assert_eq!(weight, 1);
+
+    let job = client.get_job(&id).unwrap();
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(token.balance(&client.address), 0);
+    assert_eq!(token.balance(&seller), 99_000);
+    assert_eq!(token.balance(&treasury), 1_000);
+}
+
 // ---------------------------------------------------------------------------
 // #21 — jobs_by_provider / jobs_by_client
 // ---------------------------------------------------------------------------

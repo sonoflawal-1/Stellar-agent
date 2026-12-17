@@ -259,6 +259,9 @@ enum DataKey {
     StatusIndex(JobStatus),
 }
 
+/// Event version tag, incremented when the XDR schema changes.
+pub const EVENT_VERSION: u32 = 2;
+
 const DEFAULT_FEE_BPS: u32 = 100; // 1%
 const DEFAULT_TREASURY_SPLIT: TreasurySplit = TreasurySplit {
     dev_pool_bps: 10_000,
@@ -403,6 +406,8 @@ pub struct SlaPenaltyApplied {
 #[contractevent]
 pub struct JobDisputed {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub client: Address,
     pub job_id: u64,
     pub timestamp: u64,
@@ -411,6 +416,8 @@ pub struct JobDisputed {
 /// Emitted when the contract is emergency-paused.
 #[contractevent]
 pub struct Paused {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub admin: Address,
     pub timestamp: u64,
@@ -907,6 +914,7 @@ impl AgenticCommerceContract {
         }
         env.storage().instance().set(&DataKey::ChannelsPaused, &false);
         ChannelsUnpaused {
+            version: EVENT_VERSION,
             admin: caller,
             timestamp: env.ledger().timestamp(),
         }
