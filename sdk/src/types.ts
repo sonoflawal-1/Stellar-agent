@@ -235,6 +235,174 @@ export interface MarcConfig {
   pollTimeoutMs?: number;
   /** Optional callback fired after each successful on-chain transaction. */
   onTx?: (hash: string, method: string) => void;
+  /**
+   * Optional retry policy applied to transient RPC failures (#1113).
+   *
+   * When provided, this policy overrides the default retry behaviour used by
+   * the client's RPC layer. See {@link RetryPolicy} for the available knobs.
+   * When omitted, the SDK falls back to `maxRetries` (default `3`) with
+   * jittered exponential backoff.
+   */
+  retryPolicy?: RetryPolicy;
+}
+
+// ---------------------------------------------------------------------------
+// #1113 — Typed RPC errors and configurable retry policy
+// ---------------------------------------------------------------------------
+
+/**
+ * Classification of an RPC failure (#1113).
+ *
+ * - `"transient"` — the failure may succeed if retried (e.g. HTTP 429, 5xx,
+ *   network timeouts, connection resets). Retryable under a {@link RetryPolicy}.
+ * - `"permanent"` — the failure will not succeed on retry (e.g. invalid
+ *   arguments, contract revert, insufficient balance). Never retried.
+ */
+export type RpcErrorKind = "transient" | "permanent";
+
+/**
+ * Configurable retry policy for transient RPC failures (#1113).
+ *
+ * Only errors classified as `"transient"` are retried; `"permanent"` errors
+ * are surfaced immediately. All fields are optional and fall back to the
+ * SDK defaults documented below.
+ *
+ * This type carries no secrets and performs no authorization checks — it is
+ * pure configuration consumed by the RPC layer.
+ */
+export interface RetryPolicy {
+  /** Maximum number of retry attempts after the initial call. Default `3`. */
+  maxRetries?: number;
+  /** Base delay in milliseconds before the first retry. Default `250`. */
+  baseDelayMs?: number;
+  /** Upper bound on the backoff delay in milliseconds. Default `5_000`. */
+  maxDelayMs?: number;
+  /** Multiplier applied to the delay after each attempt. Default `2`. */
+  backoffFactor?: number;
+  /** When true, apply random jitter to each delay. Default `true`. */
+  jitter?: boolean;
+  /**
+   * Optional predicate to override classification for a given error.
+   * Return `true` to treat the error as transient (retryable), `false` to
+   * treat it as permanent.
+   */
+  isRetryable?: (error: unknown) => boolean;
+}
+
+// ---------------------------------------------------------------------------
+// #1114 — Detailed invocation metadata (opt-in)
+// ---------------------------------------------------------------------------
+
+/**
+ * Detailed metadata for a single on-chain invocation (#1114).
+ *
+ * Returned only when the caller opts in via `returnMetadata: true` in
+ * {@link InvokeOptions}; existing return types are unchanged otherwise.
+ *
+ * This type carries no secrets — it only exposes public ledger data.
+ */
+export interface InvocationMetadata {
+  /** Hash of the submitted transaction. */
+  txHash: string;
+  /** Ledger sequence number in which the transaction was confirmed. */
+  ledger: number;
+  /** Base64-encoded XDR of the confirmed transaction envelope/result. */
+  xdr: string;
+}
+
+/**
+ * Wrapper pairing a decoded invocation result with its {@link InvocationMetadata}
+ * (#1114). Returned when `returnMetadata: true` is passed to an invocation.
+ */
+export interface InvocationResult<T> {
+  /** The decoded return value of the contract invocation. */
+  result: T;
+  /** Detailed transaction metadata for the invocation. */
+  metadata: InvocationMetadata;
+}
+
+/**
+ * Optional per-invocation options (#1112, #1114).
+ *
+ * - `memo` — optional transaction memo.
+ * - `returnMetadata` — when true, the invocation resolves to an
+ *   {@link InvocationResult} instead of the bare decoded value.
+ * - `idempotencyKey` — caller-supplied key used by the idempotent submission
+ *   helper (#1112) to avoid duplicating a logical operation after an
+ *   uncertain timeout.
+ *
+ * This type carries no secrets and performs no authorization checks; the
+ * caller's keypair still authorizes the transaction.
+ */
+export interface InvokeOptions {
+  /** Optional transaction memo. */
+  memo?: string;
+  /** When true, return {@link InvocationResult} with transaction metadata. */
+  returnMetadata?: boolean;
+  /** Caller-supplied key for idempotent submission (#1112). */
+  idempotencyKey?: string;
+}
+
+// ---------------------------------------------------------------------------
+// #1115 — SEP-10 challenge validation types
+// ---------------------------------------------------------------------------
+
+/**
+ * A decoded SEP-10 challenge transaction (#1115).
+ *
+ * Represents the server-issued challenge that a client must sign to prove
+ * control of an account. This type carries no secrets — it only describes
+ * public challenge data. Authorization checks (domain, network, time bounds,
+ * signing context) are performed by the SEP-10 validators, not by this type.
+ */
+export interface Sep10Challenge {
+  /** The base64-encoded XDR of the challenge transaction. */
+  xdr: string;
+  /** Home domain the challenge was issued for. */
+  homeDomain: string;
+  /** Network passphrase the challenge is bound to. */
+  networkPassphrase: string;
+  /** Server signing key that must have signed the challenge. */
+  serverSigningKey: string;
+  /** Client account expected to sign the challenge. */
+  clientAccount: string;
+  /** Challenge validity window start (Unix seconds). */
+  validFrom: number;
+  /** Challenge validity window end (Unix seconds). */
+  validUntil: number;
+}
+
+/**
+ * Options controlling SEP-10 challenge validation (#1115).
+ *
+ * All fields are optional; validators apply sensible defaults where omitted.
+ * This type carries no secrets and performs no authorization checks — the
+ * validators enforce the rules described by these options.
+ */
+export interface Sep10ValidationOptions {
+  /** Expected home domain of the challenge. */
+  homeDomain?: string;
+  /** Expected network passphrase the challenge must be bound to. */
+  networkPassphrase?: string;
+  /** Expected server signing key that must have signed the challenge. */
+  serverSigningKey?: string;
+  /** Expected client account that must sign the challenge. */
+  expectedClientAccount?: string;
+  /** Maximum allowed challenge validity window in seconds. */
+  maxTimeBoundSeconds?: number;
+}
+
+/**
+ * Result of validating a SEP-10 challenge (#1115).
+ *
+ * `valid` is true only when every configured check passes. `errors` lists the
+ * human-readable reasons for any failures (empty when valid).
+ */
+export interface Sep10ValidationResult {
+  /** True when the challenge passed all configured checks. */
+  valid: boolean;
+  /** Reasons for validation failures; empty when `valid` is true. */
+  errors: string[];
 }
 
 // ---------------------------------------------------------------------------

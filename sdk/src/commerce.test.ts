@@ -782,3 +782,166 @@ test("simulate.submit and simulate.complete validate arguments before simulating
 
   client.disconnect();
 });
+
+// ---------------------------------------------------------------------------
+// #1114 — opt-in invocation metadata (txHash / ledger / xdr)
+// ---------------------------------------------------------------------------
+
+test("write methods return the bare result by default (no metadata wrapper)", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  (client as any).invoke = async () => 42n;
+
+  const result = await client.createJob(
+    Keypair.random(),
+    Keypair.random().publicKey(),
+    Keypair.random().publicKey(),
+    TESTNET.usdcToken,
+    1_000n,
+    "test job",
+  );
+
+  // Default return type is unchanged: the bare decoded value.
+  assert.equal(result, 42n);
+  assert.equal(typeof result, "bigint");
+
+  client.disconnect();
+});
+
+test("write methods return result plus txHash/ledger/xdr when returnMetadata is true", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  const txHash = "ab".repeat(32);
+  const ledger = 123456;
+  const xdrString = "AAAAAgAAAAB...";
+
+  (client as any).invoke = async () => 42n;
+  (client as any).lastInvocationMetadata = { txHash, ledger, xdr: xdrString };
+
+  const result = await client.createJob(
+    Keypair.random(),
+    Keypair.random().publicKey(),
+    Keypair.random().publicKey(),
+    TESTNET.usdcToken,
+    1_000n,
+    "test job",
+    { returnMetadata: true },
+  );
+
+  assert.ok(result && typeof result === "object");
+  assert.equal((result as any).result, 42n);
+  assert.equal((result as any).txHash, txHash);
+  assert.equal((result as any).ledger, ledger);
+  assert.equal((result as any).xdr, xdrString);
+
+  client.disconnect();
+});
+
+test("submit returns metadata when returnMetadata is true and bare result otherwise", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  const txHash = "cd".repeat(32);
+  (client as any).invoke = async () => true;
+  (client as any).lastInvocationMetadata = { txHash, ledger: 7, xdr: "BBBB" };
+
+  const provider = Keypair.random();
+  const hash = client.computeDeliverableHash(Buffer.from("deliverable"));
+
+  const bare = await client.submit(provider, 1n, "https://example.com/d", hash);
+  assert.equal(bare, true);
+
+  const withMeta = await client.submit(provider, 1n, "https://example.com/d", hash, {
+    returnMetadata: true,
+  });
+  assert.equal((withMeta as any).result, true);
+  assert.equal((withMeta as any).txHash, txHash);
+  assert.equal((withMeta as any).ledger, 7);
+  assert.equal((withMeta as any).xdr, "BBBB");
+
+  client.disconnect();
+});
+
+// ---------------------------------------------------------------------------
+// #1112 — idempotent transaction submission helper
+// ---------------------------------------------------------------------------
+
+test("submitSignedXdr returns the cached hash for a duplicate signed XDR without resending", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  let sendCount = 0;
+  const expectedHash = "ef".repeat(32);
+  (client as any).sendSignedTransaction = async () => {
+    sendCount += 1;
+    return { hash: expectedHash, ledger: 99, xdr: "CCCC" };
+  };
+
+  const signedXdr = "AAAAAgAAAABsigned-transaction-xdr";
+
+  const first = await client.submitSignedXdr(signedXdr);
+  assert.equal(first, expectedHash);
+  assert.equal(sendCount, 1);
+
+  // Submitting the exact same signed XDR again must not hit the network.
+  const second = await client.submitSignedXdr(signedXdr);
+  assert.equal(second, expectedHash);
+  assert.equal(sendCount, 1);
+
+  client.disconnect();
+});
+
+test("submitSignedXdr returns metadata for duplicates when returnMetadata is true", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  let sendCount = 0;
+  const expectedHash = "12".repeat(32);
+  (client as any).sendSignedTransaction = async () => {
+    sendCount += 1;
+    return { hash: expectedHash, ledger: 55, xdr: "DDDD" };
+  };
+
+  const signedXdr = "AAAAAgAAAABanother-signed-xdr";
+
+  await client.submitSignedXdr(signedXdr);
+  const meta = await client.submitSignedXdr(signedXdr, { returnMetadata: true });
+
+  assert.equal(sendCount, 1);
+  assert.equal((meta as any).result, expectedHash);
+  assert.equal((meta as any).txHash, expectedHash);
+  assert.equal((meta as any).ledger, 55);
+  assert.equal((meta as any).xdr, "DDDD");
+
+  client.disconnect();
+});
+
+test("submitSignedXdr rejects an empty signed XDR before touching the network", async () => {
+  const client = new CommerceClient({
+    ...TESTNET,
+    rpcUrl: "https://example.invalid",
+  });
+
+  let sendCount = 0;
+  (client as any).sendSignedTransaction = async () => {
+    sendCount += 1;
+    return { hash: "00", ledger: 1, xdr: "" };
+  };
+
+  await assert.rejects(client.submitSignedXdr(""), /signed xdr/i);
+  assert.equal(sendCount, 0);
+
+  client.disconnect();
+});
