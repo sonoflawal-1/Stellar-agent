@@ -1135,6 +1135,85 @@ fn cancel_panics_with_job_not_found_for_unknown_id() {
     client.cancel(&buyer, &9999u64);
 }
 
+// ===========================================================================
+// Issue #934 — get_job_status hot-field getter tests
+// ===========================================================================
+
+/// get_job_status() returns None for a job id that has never been created.
+#[test]
+fn get_job_status_returns_none_for_unknown_id() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _treasury) = setup(&env);
+    assert!(client.get_job_status(&9999u64).is_none());
+}
+
+/// get_job_status() returns a JobMeta consistent with get_job() across the
+/// full job lifecycle: Funded → Submitted → Completed.
+#[test]
+fn get_job_status_mirrors_full_job_status_through_lifecycle() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    let id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+
+    // After creation: Funded.
+    let meta = client.get_job_status(&id).unwrap();
+    assert_eq!(meta.status, JobStatus::Funded);
+    assert_eq!(meta.client, buyer);
+
+    // After submit: Submitted.
+    let hash = sample_hash(&env);
+    client.submit(&seller, &id, &String::from_str(&env, "ipfs://work.json"), &hash);
+    let meta = client.get_job_status(&id).unwrap();
+    assert_eq!(meta.status, JobStatus::Submitted);
+
+    // After complete: Completed.
+    client.complete(&buyer, &id, &Some(hash));
+    let meta = client.get_job_status(&id).unwrap();
+    assert_eq!(meta.status, JobStatus::Completed);
+}
+
+/// get_job_status() reflects Cancelled after cancel().
+#[test]
+fn get_job_status_reflects_cancelled_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    let id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "ipfs://job.json"),
+        &0u64,
+        &0u32,
+    );
+    client.cancel(&buyer, &id);
+    let meta = client.get_job_status(&id).unwrap();
+    assert_eq!(meta.status, JobStatus::Cancelled);
+}
+
 // ---------------------------------------------------------------------------
 // #21 — jobs_by_provider / jobs_by_client
 // ---------------------------------------------------------------------------
