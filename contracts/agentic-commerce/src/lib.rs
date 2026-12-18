@@ -51,6 +51,10 @@ pub enum Error {
     ChannelDepositExceeded = 24,
     /// #1106 — metadata visibility hint is not a recognised value.
     InvalidMetadataVisibility = 25,
+    /// #1102 — voucher signer rotation is only allowed on an active channel.
+    ChannelNotRotatable = 26,
+    /// #1102 — the new voucher signer key must differ from the current one.
+    InvalidVoucherKey = 27,
 }
 
 /// Lifecycle states for a job escrow.
@@ -301,6 +305,8 @@ enum DataKey {
     JobMetadataVisibility(u64),
     /// #1107 — independent per-token escrow liability accounting.
     TokenLiability(Address),
+    /// #1102 — nonce checkpoint recorded at the last voucher signer rotation.
+    ChannelNonceCheckpoint(u64),
 }
 
 const DEFAULT_FEE_BPS: u32 = 100; // 1%
@@ -649,6 +655,45 @@ pub struct JobMetadataVisibilitySet {
     pub visibility: u32,
 }
 
+/// #1102 — Emitted when a payer rotates the voucher signer key of a channel.
+#[contractevent]
+pub struct ChannelSignerRotated {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub payer: Address,
+    pub channel_id: u64,
+    pub new_voucher_key: soroban_sdk::BytesN<32>,
+    pub nonce_checkpoint: u64,
+}
+
+/// #1103 — Read-only settlement preview for a payment channel.
+///
+/// Returned by `preview_settlement(channel_id)`. Requires no authorization.
+///
+/// Semantics:
+/// - `eligible` is true only when the channel exists, is in the closing state
+///   (i.e. `closing_at != 0`), the challenge window has elapsed
+///   (`now >= closing_at`), and the accepted voucher amount does not exceed
+///   the channel deposit.
+/// - `remaining` is `deposit - amount` (clamped at 0) — the balance that would
+///   be refunded to the payer on settlement.
+/// - `reason` is a stable machine-readable code:
+///   - `0` — eligible
+///   - `1` — channel not found
+///   - `2` — channel is still open (not closing)
+///   - `3` — challenge window has not yet elapsed
+///   - `4` — accepted voucher amount exceeds deposit
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementPreview {
+    pub eligible: bool,
+    pub reason: u32,
+    pub amount: i128,
+    pub remaining: i128,
+    pub challenge_until: u64,
+}
+
 #[contractevent]
 pub struct JobApproved {
     #[topic]
@@ -821,6 +866,15 @@ impl AgenticCommerceContract {
         if voucher.channel_id != channel.id || voucher.amount < 0 || voucher.amount > channel.deposit {
             panic!("invalid channel voucher");
         }
+        // #1102 — vouchers signed before the last signer rotation are rejected.
+        let checkpoint: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ChannelNonceCheckpoint(channel.id))
+            .unwrap_or(0);
+        if voucher.nonce <= checkpoint {
+            panic!("voucher nonce at or below rotation checkpoint");
+        }
         env.crypto().ed25519_verify(
             &channel.voucher_key,
             &Self::voucher_message(env, voucher),
@@ -864,6 +918,14 @@ impl AgenticCommerceContract {
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         let updated = current.checked_sub(amount).expect("token liability underflow");
         env.storage().persistent().set(&key, &updated);
+    }
+
+    /// #1100 — Read the outstanding escrow liability for `token` (0 when unset).
+    fn token_liability(env: &Env, token: &Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TokenLiability(token.clone()))
+            .unwrap_or(0)
     }
 }
 
@@ -2802,6 +2864,125 @@ impl AgenticCommerceContract {
             .instance()
             .get(&DataKey::Paused)
             .unwrap_or(false)
+    }
+
+    /// #1100 — Read-only: outstanding escrow liability for `token`.
+    ///
+    /// Equals the sum of all outstanding job escrow plus all open payment
+    /// channel deposits denominated in `token`. Returns 0 when no liability
+    /// has ever been recorded for the token. Requires no authorization.
+    pub fn get_token_liability(env: Env, token: Address) -> i128 {
+        Self::token_liability(&env, &token)
+    }
+
+    /// #1102 — Rotate the voucher signer key for a payment channel.
+    ///
+    /// Only the channel's payer may rotate the key. Rotation is rejected on
+    /// channels that are closing or already settled. The channel's current
+    /// accepted nonce is stored as a checkpoint so that vouchers signed by the
+    /// old key with `nonce <= checkpoint` are rejected, and vouchers signed by
+    /// the new key must use `nonce > checkpoint`.
+    pub fn rotate_voucher_signer(
+        env: Env,
+        caller: Address,
+        channel_id: u64,
+        new_voucher_key: soroban_sdk::BytesN<32>,
+    ) {
+        Self::require_not_paused(&env);
+        Self::require_channels_not_paused(&env);
+        caller.require_auth();
+        let mut channel: PaymentChannel = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Channel(channel_id))
+            .unwrap_or_else(|| panic!("channel not found"));
+        if caller != channel.payer {
+            panic_with_error!(&env, Error::NotPayer);
+        }
+        if channel.closing_at != 0 {
+            panic_with_error!(&env, Error::ChannelNotRotatable);
+        }
+        if new_voucher_key == channel.voucher_key {
+            panic_with_error!(&env, Error::InvalidVoucherKey);
+        }
+        let checkpoint = channel.nonce;
+        channel.voucher_key = new_voucher_key.clone();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Channel(channel_id), &channel);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ChannelNonceCheckpoint(channel_id), &checkpoint);
+
+        ChannelSignerRotated {
+            version: EVENT_VERSION,
+            payer: caller,
+            channel_id,
+            new_voucher_key,
+            nonce_checkpoint: checkpoint,
+        }
+        .publish(&env);
+    }
+
+    /// #1103 — Read-only settlement preview for a payment channel.
+    ///
+    /// Requires no authorization. See `SettlementPreview` for the meaning of
+    /// the returned fields and reason codes.
+    pub fn preview_settlement(env: Env, channel_id: u64) -> SettlementPreview {
+        let Some(channel): Option<PaymentChannel> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Channel(channel_id))
+        else {
+            return SettlementPreview {
+                eligible: false,
+                reason: 1,
+                amount: 0,
+                remaining: 0,
+                challenge_until: 0,
+            };
+        };
+        let amount = channel.amount;
+        let remaining = if channel.deposit > amount {
+            channel.deposit - amount
+        } else {
+            0
+        };
+        if channel.closing_at == 0 {
+            return SettlementPreview {
+                eligible: false,
+                reason: 2,
+                amount,
+                remaining,
+                challenge_until: 0,
+            };
+        }
+        if amount > channel.deposit {
+            return SettlementPreview {
+                eligible: false,
+                reason: 4,
+                amount,
+                remaining: 0,
+                challenge_until: channel.closing_at,
+            };
+        }
+        let now = env.ledger().timestamp();
+        if now < channel.closing_at {
+            return SettlementPreview {
+                eligible: false,
+                reason: 3,
+                amount,
+                remaining,
+                challenge_until: channel.closing_at,
+            };
+        }
+        SettlementPreview {
+            eligible: true,
+            reason: 0,
+            amount,
+            remaining,
+            challenge_until: channel.closing_at,
+        }
     }
 
     // -----------------------------------------------------------------------
