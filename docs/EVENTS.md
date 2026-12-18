@@ -47,7 +47,11 @@ topic header above. Every event data object rejects undeclared fields.
     "JobCreated": {
       "type": "object",
       "required": ["job_id", "budget"],
-      "properties": {"job_id": {"$ref": "#/$defs/U64"}, "budget": {"$ref": "#/$defs/I128"}},
+      "properties": {
+        "job_id": {"$ref": "#/$defs/U64"},
+        "budget": {"$ref": "#/$defs/I128"},
+        "metadata_visibility": {"$ref": "#/$defs/VisibilityHint"}
+      },
       "additionalProperties": false
     },
     "BatchJobsCreated": {
@@ -145,7 +149,8 @@ topic header above. Every event data object rejects undeclared fields.
       "required": ["job_id", "budget", "milestone_count"],
       "properties": {
         "job_id": {"$ref": "#/$defs/U64"}, "budget": {"$ref": "#/$defs/I128"},
-        "milestone_count": {"$ref": "#/$defs/U32"}
+        "milestone_count": {"$ref": "#/$defs/U32"},
+        "metadata_visibility": {"$ref": "#/$defs/VisibilityHint"}
       },
       "additionalProperties": false
     },
@@ -185,7 +190,17 @@ topic header above. Every event data object rejects undeclared fields.
       "required": ["channel_id", "provider", "deposit"],
       "properties": {
         "channel_id": {"$ref": "#/$defs/U64"}, "provider": {"$ref": "#/$defs/Address"},
-        "deposit": {"$ref": "#/$defs/I128"}
+        "deposit": {"$ref": "#/$defs/I128"},
+        "expires_at": {"$ref": "#/$defs/U64"}
+      },
+      "additionalProperties": false
+    },
+    "ChannelToppedUp": {
+      "type": "object",
+      "required": ["channel_id", "amount", "deposit", "expires_at"],
+      "properties": {
+        "channel_id": {"$ref": "#/$defs/U64"}, "amount": {"$ref": "#/$defs/I128"},
+        "deposit": {"$ref": "#/$defs/I128"}, "expires_at": {"$ref": "#/$defs/U64"}
       },
       "additionalProperties": false
     },
@@ -276,10 +291,56 @@ topic header above. Every event data object rejects undeclared fields.
     "Hash32": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
     "U32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
     "U64": {"type": "integer", "minimum": 0},
-    "I128": {"type": "integer"}
+    "I128": {"type": "integer"},
+    "VisibilityHint": {"type": "string", "enum": ["public", "private", "restricted"]}
   }
 }
 ```
+
+## Versioned event notes
+
+### `ChannelToppedUp` (v2)
+
+`ChannelToppedUp` is a new v2 event emitted when a payer adds funds to an
+existing, active payment channel. It never resets the channel nonce or its
+settlement history.
+
+- **Authorization**: only the channel's payer may top up. The payer must
+  authorize the call; the contract pulls `amount` from the payer into the
+  channel escrow.
+- **Data**: `channel_id` identifies the channel, `amount` is the amount
+  transferred in this top-up, `deposit` is the channel's total deposit after
+  the top-up, and `expires_at` is the channel's lifetime deadline after the
+  top-up (unchanged by a top-up unless the contract's configured maximum
+  lifetime requires it to be clamped).
+- **Failure cases**: topping up a channel that is not active (closing,
+  settled, or expired), a zero or negative `amount`, or a top-up that would
+  push the total deposit above the configured maximum deposit limit must
+  fail and emit no event.
+- **Boundary cases**: a top-up that brings the total deposit exactly to the
+  maximum deposit limit succeeds; a top-up that would exceed it fails.
+
+### Channel lifetime and deposit limits
+
+`ChannelOpened` gains an optional `expires_at` field (`u64`). When present it
+is the absolute ledger timestamp after which the channel can no longer be
+used or topped up. Channels opened before this field existed are treated as
+having no configured deadline. The maximum lifetime and maximum deposit are
+configuration values; exceeding either on `open_channel` fails without
+emitting `ChannelOpened`.
+
+### Job metadata visibility hints
+
+`JobCreated` and `MilestoneJobCreated` gain an optional
+`metadata_visibility` field (`VisibilityHint`). It is a hint for off-chain
+metadata consumers only and does not change on-chain data: all on-chain job
+fields remain public. When the field is absent, consumers must treat the
+metadata visibility as unspecified. Unknown hint values must be retained as
+raw events rather than rejected, per the compatibility rules above.
+
+Historical v1 events and previously published v2 events without these optional
+fields remain valid under their original definitions; the optional fields
+must not be reinterpreted for older versions.
 
 ## Compatibility rules
 

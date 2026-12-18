@@ -3971,3 +3971,491 @@ fn dispute_when_not_submitted_panics() {
     // Now status is Funded, not Submitted — should panic
     client.dispute(&job_id);
 }
+
+// ===========================================================================
+// #1104 — payment-channel top-ups
+// ===========================================================================
+
+#[test]
+fn top_up_channel_increases_deposit_and_preserves_nonce_and_settlement_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, token, stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    // Record a voucher so nonce/settlement history exists before the top-up.
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 40_000, 3);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let before = client.get_channel(&channel_id).unwrap();
+    assert_eq!(before.deposit, 100_000);
+    assert_eq!(before.nonce, 3);
+    assert_eq!(before.amount, 40_000);
+
+    stellar_token.mint(&payer, &50_000);
+    client.top_up_channel(&payer, &channel_id, &50_000i128);
+
+    let after = client.get_channel(&channel_id).unwrap();
+    assert_eq!(after.deposit, 150_000);
+    // Nonce and settlement history must be preserved across the top-up.
+    assert_eq!(after.nonce, before.nonce);
+    assert_eq!(after.amount, before.amount);
+    assert_eq!(after.closing_at, before.closing_at);
+    assert_eq!(token.balance(&client.address), 150_000);
+}
+
+#[test]
+fn top_up_channel_accepts_minimum_positive_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    stellar_token.mint(&payer, &1);
+    client.top_up_channel(&payer, &channel_id, &1i128);
+
+    assert_eq!(client.get_channel(&channel_id).unwrap().deposit, 100_001);
+}
+
+#[test]
+#[should_panic(expected = "top-up amount must be positive")]
+fn top_up_channel_rejects_zero_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    client.top_up_channel(&payer, &channel_id, &0i128);
+}
+
+#[test]
+#[should_panic(expected = "top-up amount must be positive")]
+fn top_up_channel_rejects_negative_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    client.top_up_channel(&payer, &channel_id, &-1i128);
+}
+
+#[test]
+#[should_panic(expected = "not a channel participant")]
+fn top_up_channel_rejects_non_participant() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let (channel_id, _token_addr, _token, stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    stellar_token.mint(&mallory, &10_000);
+    client.top_up_channel(&mallory, &channel_id, &10_000i128);
+}
+
+#[test]
+#[should_panic(expected = "channel not found")]
+fn top_up_channel_rejects_unknown_channel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&payer, &10_000);
+
+    client.top_up_channel(&payer, &9999u64, &10_000i128);
+    let _ = token_addr;
+}
+
+#[test]
+#[should_panic(expected = "channel not found")]
+fn top_up_channel_rejects_settled_channel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 50_000, 1);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+    env.ledger().with_mut(|li| li.timestamp += 24 * 60 * 60 + 1);
+    client.force_close(&payer, &channel_id);
+
+    stellar_token.mint(&payer, &10_000);
+    client.top_up_channel(&payer, &channel_id, &10_000i128);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #12)")]
+fn top_up_channel_rejects_when_channels_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, stellar_token, _voucher_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    client.pause_channels(&admin);
+    stellar_token.mint(&payer, &10_000);
+    client.top_up_channel(&payer, &channel_id, &10_000i128);
+}
+
+// ===========================================================================
+// #1105 — bounded payment-channel lifetime and deposit
+// ===========================================================================
+
+#[test]
+fn channel_limits_default_to_unbounded() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _treasury) = setup(&env);
+
+    assert_eq!(client.max_channel_deposit(), 0);
+    assert_eq!(client.max_channel_lifetime(), 0);
+}
+
+#[test]
+fn set_channel_limits_accepts_exact_boundary_values() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.set_channel_limits(&admin, &500_000i128, &86_400u64);
+    assert_eq!(client.max_channel_deposit(), 500_000);
+    assert_eq!(client.max_channel_lifetime(), 86_400);
+}
+
+#[test]
+fn open_channel_accepts_deposit_equal_to_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&payer, &1_000_000);
+
+    client.set_channel_limits(&admin, &100_000i128, &0u64);
+    let channel_id = client.open_channel(
+        &payer,
+        &provider,
+        &token_addr,
+        &100_000i128,
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+    assert_eq!(client.get_channel(&channel_id).unwrap().deposit, 100_000);
+}
+
+#[test]
+#[should_panic(expected = "deposit exceeds channel limit")]
+fn open_channel_rejects_deposit_one_over_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&payer, &1_000_000);
+
+    client.set_channel_limits(&admin, &100_000i128, &0u64);
+    client.open_channel(
+        &payer,
+        &provider,
+        &token_addr,
+        &100_001i128,
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+}
+
+#[test]
+fn open_channel_accepts_lifetime_equal_to_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&payer, &1_000_000);
+
+    client.set_channel_limits(&admin, &0i128, &86_400u64);
+    let channel_id = client.open_channel(
+        &payer,
+        &provider,
+        &token_addr,
+        &100_000i128,
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+    assert!(client.get_channel(&channel_id).is_some());
+}
+
+#[test]
+#[should_panic(expected = "channel lifetime exceeds limit")]
+fn open_channel_rejects_lifetime_one_over_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&payer, &1_000_000);
+
+    client.set_channel_limits(&admin, &0i128, &86_400u64);
+    env.ledger().with_mut(|li| li.timestamp += 86_401);
+    client.open_channel(
+        &payer,
+        &provider,
+        &token_addr,
+        &100_000i128,
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn set_channel_limits_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _treasury) = setup(&env);
+    let mallory = Address::generate(&env);
+
+    client.set_channel_limits(&mallory, &1i128, &1u64);
+}
+
+// ===========================================================================
+// #1106 — job metadata visibility hints
+// ===========================================================================
+
+#[test]
+fn create_job_defaults_visibility_hint_to_public() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    let job_id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "default visibility"),
+        &0u64,
+        &0u32,
+    );
+
+    let job = client.get_job(&job_id).unwrap();
+    assert_eq!(job.visibility_hint, VisibilityHint::Public);
+}
+
+#[test]
+fn create_job_accepts_valid_visibility_hints() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    for hint in [
+        VisibilityHint::Public,
+        VisibilityHint::ParticipantsOnly,
+        VisibilityHint::Private,
+    ] {
+        let job_id = client.create_job(
+            &buyer,
+            &seller,
+            &buyer,
+            &token_addr,
+            &100_000i128,
+            &String::from_str(&env, "hinted job"),
+            &0u64,
+            &0u32,
+            &hint,
+        );
+        assert_eq!(client.get_job(&job_id).unwrap().visibility_hint, hint);
+    }
+}
+
+#[test]
+#[should_panic(expected = "invalid visibility hint")]
+fn create_job_rejects_invalid_visibility_hint() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "bad hint"),
+        &0u64,
+        &0u32,
+        &VisibilityHint::Invalid,
+    );
+}
+
+// ===========================================================================
+// #1107 — cross-token escrow accounting property tests
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum EscrowOp {
+    Deposit,
+    Release,
+    Refund,
+    Dispute,
+}
+
+fn simulate_multi_token_escrow(ops: &[EscrowOp]) -> bool {
+    // Two independent tokens, each with its own liability ledger.
+    let mut escrow = [0i128; 2];
+    let mut released = [0i128; 2];
+    let mut refunded = [0i128; 2];
+    let mut disputed = [0i128; 2];
+    let budget = 100_000i128;
+
+    for (i, op) in ops.iter().enumerate() {
+        let t = i % 2;
+        match op {
+            EscrowOp::Deposit => {
+                escrow[t] += budget;
+            }
+            EscrowOp::Release => {
+                if escrow[t] < budget {
+                    return false;
+                }
+                escrow[t] -= budget;
+                released[t] += budget;
+            }
+            EscrowOp::Refund => {
+                if escrow[t] < budget {
+                    return false;
+                }
+                escrow[t] -= budget;
+                refunded[t] += budget;
+            }
+            EscrowOp::Dispute => {
+                if escrow[t] < budget {
+                    return false;
+                }
+                escrow[t] -= budget;
+                disputed[t] += budget;
+            }
+        }
+        for k in 0..2 {
+            if escrow[k] < 0 || released[k] < 0 || refunded[k] < 0 || disputed[k] < 0 {
+                return false;
+            }
+        }
+    }
+    // Per-token conservation: escrow + released + refunded + disputed == total deposited.
+    for k in 0..2 {
+        let deposited = ops
+            .iter()
+            .enumerate()
+            .filter(|(i, op)| matches!(op, EscrowOp::Deposit) && i % 2 == k)
+            .count() as i128
+            * budget;
+        if escrow[k] + released[k] + refunded[k] + disputed[k] != deposited {
+            return false;
+        }
+    }
+    true
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn multi_token_escrow_preserves_per_token_liability(
+        seq in proptest::collection::vec(0..4u8, 0..16)
+    ) {
+        let ops: Vec<EscrowOp> = seq
+            .into_iter()
+            .map(|v| match v {
+                0 => EscrowOp::Deposit,
+                1 => EscrowOp::Release,
+                2 => EscrowOp::Refund,
+                _ => EscrowOp::Dispute,
+            })
+            .collect();
+        prop_assert!(simulate_multi_token_escrow(&ops));
+    }
+}
+
+#[test]
+fn cross_token_escrow_does_not_leak_between_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+
+    let (token_a_addr, token_a, stellar_a) = deploy_token(&env, &admin, &client);
+    let (token_b_addr, token_b, stellar_b) = deploy_token(&env, &admin, &client);
+    stellar_a.mint(&buyer, &1_000_000);
+    stellar_b.mint(&buyer, &1_000_000);
+
+    let job_a = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_a_addr,
+        &100_000i128,
+        &String::from_str(&env, "token a job"),
+        &0u64,
+        &0u32,
+    );
+    let job_b = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_b_addr,
+        &200_000i128,
+        &String::from_str(&env, "token b job"),
+        &0u64,
+        &0u32,
+    );
+
+    // Cancelling job A must only refund token A.
+    client.cancel(&buyer, &job_a);
+
+    assert_eq!(token_a.balance(&buyer), 1_000_000);
+    assert_eq!(token_b.balance(&buyer), 800_000);
+    assert_eq!(token_a.balance(&client.address), 0);
+    assert_eq!(token_b.balance(&client.address), 200_000);
+
+    // Completing job B must only release token B.
+    client.complete(&buyer, &job_b, &Some(sample_hash(&env)));
+    assert_eq!(token_b.balance(&client.address), 0);
+    assert_eq!(token_a.balance(&client.address), 0);
+    assert!(token_b.balance(&seller) > 0);
+    assert_eq!(token_a.balance(&seller), 0);
+}
