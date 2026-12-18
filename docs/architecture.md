@@ -267,6 +267,46 @@ can finalize after it; settlement pays the provider the latest accepted
 amount and returns the unused deposit to the payer. If no voucher is submitted,
 the payer can reclaim the full deposit after the same timeout.
 
+### Voucher Signer Rotation
+
+A payer may rotate the Ed25519 key used to sign channel vouchers without
+closing the channel. `rotate_channel_key` (or the equivalent rotation entry
+point) takes the channel id, the new voucher public key, and a nonce
+checkpoint, and is authorized **only** by the channel's `payer` address; any
+other caller — including the provider and the contract admin — is rejected.
+
+Rotation is replay-safe and monotonic:
+
+- The new key is stored together with a **nonce checkpoint** equal to the
+  highest nonce already accepted for the channel. Vouchers signed by the old
+  key with a nonce at or below the checkpoint are permanently rejected, so a
+  previously issued voucher cannot be replayed after rotation.
+- The checkpoint can never move backwards: a rotation request whose checkpoint
+  is lower than the channel's current highest accepted nonce is rejected.
+- Vouchers signed by the new key are accepted only for nonces strictly greater
+  than the checkpoint, and the usual strictly-increasing-nonce rule continues
+  to apply across rotations.
+- Rotation is rejected once a close has been initiated or the channel is no
+  longer active (expired, closed, or past its maximum lifetime), since the
+  challenge window is already settling against a fixed key and deposit.
+- The cumulative accepted voucher amount is preserved across rotation; only
+  the signing key and nonce checkpoint change.
+
+### Settlement Preview
+
+`preview_channel_settlement` (read-only) exposes settlement eligibility and the
+remaining channel balance without mutating state or transferring tokens. It
+returns whether the channel can currently be settled (active, expired, or in
+its challenge window, and whether the caller-supplied voucher, if any, would be
+accepted), the latest accepted voucher amount, and the remaining balance
+(`deposit - accepted amount`) that would be refunded to the payer.
+
+The preview is a pure view: it performs **no authorization checks** beyond
+reading public channel state, accepts any caller, and never writes storage or
+emits events. It is intended for dashboards, SDKs, and providers deciding
+whether to submit a voucher or wait for the challenge period to elapse.
+=======
+
 ### Active Channel Top-Ups
 
 A payer may add funds to an open channel without closing it. `top_up_channel`
@@ -313,6 +353,28 @@ deposits). Property tests exercise arbitrary sequences of operations across
 multiple tokens to confirm that no path can credit one token's liability from
 another token's balance, and that refunds and payouts never exceed the
 liabilities recorded for the token being transferred.
+
+#### Per-Token Liability Totals
+
+The contract maintains two per-token outstanding liability counters:
+
+- **Job escrow liability** — the sum of budgets locked in open jobs for a
+  given token, incremented on `create_job` / `create_job_multi_eval` and
+  decremented when the job is completed, cancelled, or approved to quorum.
+- **Channel deposit liability** — the sum of deposits held in active payment
+  channels for a given token, incremented on `open_channel` and
+  `top_up_channel` and decremented on `close_channel` / `force_close` as the
+  deposit is paid out and refunded.
+
+Both counters are exposed through a read-only getter (e.g.
+`get_token_liability(token)`) returning the job total, the channel total, and
+their sum. The getter is a pure view: it requires **no authorization**, accepts
+any caller, and never mutates state. Counters are keyed by token address, so
+liabilities for one token can never be satisfied from another token's balance,
+and a token with no recorded activity reports zero totals. Counters are
+decremented by exactly the amount transferred out on each settlement path, so
+they can never underflow or drift from the actual escrowed funds.
+=======
 
 ## Job Metadata Visibility Hints
 

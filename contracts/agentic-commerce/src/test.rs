@@ -4459,3 +4459,695 @@ fn cross_token_escrow_does_not_leak_between_tokens() {
     assert!(token_b.balance(&seller) > 0);
     assert_eq!(token_a.balance(&seller), 0);
 }
+
+// ===========================================================================
+// #1100 — per-token escrow liability totals
+// ===========================================================================
+
+#[test]
+fn escrow_liability_starts_at_zero_for_unknown_token() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let (token_addr, _token, _stellar) = deploy_token(&env, &admin, &client);
+
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+}
+
+#[test]
+fn escrow_liability_accumulates_across_jobs_and_channels() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar) = deploy_token(&env, &admin, &client);
+    stellar.mint(&buyer, &2_000_000);
+
+    client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "liability job 1"),
+        &0u64,
+        &0u32,
+    );
+    client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &150_000i128,
+        &String::from_str(&env, "liability job 2"),
+        &0u64,
+        &0u32,
+    );
+    client.open_channel(
+        &buyer,
+        &seller,
+        &token_addr,
+        &50_000i128,
+        &BytesN::from_array(&env, &[1u8; 32]),
+    );
+
+    assert_eq!(client.escrow_liability(&token_addr), 300_000);
+}
+
+#[test]
+fn escrow_liability_is_tracked_independently_per_token() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_a_addr, _token_a, stellar_a) = deploy_token(&env, &admin, &client);
+    let (token_b_addr, _token_b, stellar_b) = deploy_token(&env, &admin, &client);
+    stellar_a.mint(&buyer, &1_000_000);
+    stellar_b.mint(&buyer, &1_000_000);
+
+    client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_a_addr,
+        &100_000i128,
+        &String::from_str(&env, "token a"),
+        &0u64,
+        &0u32,
+    );
+    client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_b_addr,
+        &250_000i128,
+        &String::from_str(&env, "token b"),
+        &0u64,
+        &0u32,
+    );
+
+    assert_eq!(client.escrow_liability(&token_a_addr), 100_000);
+    assert_eq!(client.escrow_liability(&token_b_addr), 250_000);
+}
+
+#[test]
+fn escrow_liability_decrements_on_cancel_refund() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar) = deploy_token(&env, &admin, &client);
+    stellar.mint(&buyer, &1_000_000);
+
+    let job_id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "refund job"),
+        &0u64,
+        &0u32,
+    );
+    assert_eq!(client.escrow_liability(&token_addr), 100_000);
+
+    client.cancel(&buyer, &job_id);
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+}
+
+#[test]
+fn escrow_liability_decrements_on_completion_release() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar) = deploy_token(&env, &admin, &client);
+    stellar.mint(&buyer, &1_000_000);
+
+    let job_id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "release job"),
+        &0u64,
+        &0u32,
+    );
+    assert_eq!(client.escrow_liability(&token_addr), 100_000);
+
+    client.complete(&buyer, &job_id, &Some(sample_hash(&env)));
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+}
+
+#[test]
+fn escrow_liability_decrements_on_channel_settlement() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    assert_eq!(client.escrow_liability(&token_addr), 100_000);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 60_000, 1);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+    env.ledger().with_mut(|li| li.timestamp += 24 * 60 * 60 + 1);
+    client.force_close(&payer, &channel_id);
+
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+}
+
+#[test]
+fn escrow_liability_unchanged_when_job_creation_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar) = deploy_token(&env, &admin, &client);
+    stellar.mint(&buyer, &1_000_000);
+
+    // Budget below minimum must fail and leave liability untouched.
+    let res = client.try_create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &0i128,
+        &String::from_str(&env, "invalid"),
+        &0u64,
+        &0u32,
+    );
+    assert!(res.is_err());
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+}
+
+#[test]
+fn escrow_liability_never_underflows_after_full_drain() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar) = deploy_token(&env, &admin, &client);
+    stellar.mint(&buyer, &1_000_000);
+
+    let job_id = client.create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "drain job"),
+        &0u64,
+        &0u32,
+    );
+    client.cancel(&buyer, &job_id);
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+
+    // A second cancel must be rejected and must not drive liability negative.
+    let res = client.try_cancel(&buyer, &job_id);
+    assert!(res.is_err());
+    assert_eq!(client.escrow_liability(&token_addr), 0);
+}
+
+// ===========================================================================
+// #1101 — payment-channel state transition model tests
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum ChannelOp {
+    Open,
+    TopUp(i128),
+    Voucher(u64, i128),
+    Close(u64, i128),
+    Settle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelPhase {
+    Open,
+    Closing,
+    Settled,
+}
+
+struct ChannelModel {
+    deposit: i128,
+    nonce: u64,
+    amount: i128,
+    phase: ModelPhase,
+}
+
+impl ChannelModel {
+    fn new() -> Self {
+        Self {
+            deposit: 0,
+            nonce: 0,
+            amount: 0,
+            phase: ModelPhase::Settled,
+        }
+    }
+
+    fn apply(&mut self, op: ChannelOp) -> bool {
+        match op {
+            ChannelOp::Open => {
+                if self.phase != ModelPhase::Settled {
+                    return false;
+                }
+                self.deposit = 100_000;
+                self.nonce = 0;
+                self.amount = 0;
+                self.phase = ModelPhase::Open;
+                true
+            }
+            ChannelOp::TopUp(amt) => {
+                if self.phase == ModelPhase::Settled || amt <= 0 {
+                    return false;
+                }
+                self.deposit += amt;
+                true
+            }
+            ChannelOp::Voucher(nonce, amt) => {
+                if self.phase == ModelPhase::Settled {
+                    return false;
+                }
+                if nonce <= self.nonce || amt > self.deposit || amt < self.amount {
+                    return false;
+                }
+                self.nonce = nonce;
+                self.amount = amt;
+                true
+            }
+            ChannelOp::Close(nonce, amt) => {
+                if self.phase == ModelPhase::Settled {
+                    return false;
+                }
+                if nonce <= self.nonce || amt > self.deposit || amt < self.amount {
+                    return false;
+                }
+                self.nonce = nonce;
+                self.amount = amt;
+                self.phase = ModelPhase::Closing;
+                true
+            }
+            ChannelOp::Settle => {
+                if self.phase != ModelPhase::Closing {
+                    return false;
+                }
+                self.phase = ModelPhase::Settled;
+                self.deposit = 0;
+                self.amount = 0;
+                true
+            }
+        }
+    }
+}
+
+fn simulate_channel_sequence(ops: &[ChannelOp]) -> bool {
+    let mut model = ChannelModel::new();
+    for op in ops {
+        let _ = model.apply(*op);
+        if model.deposit < 0 || model.amount < 0 || model.amount > model.deposit {
+            return false;
+        }
+    }
+    true
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn channel_model_preserves_invariants(
+        seq in proptest::collection::vec(0..5u8, 0..20)
+    ) {
+        let ops: Vec<ChannelOp> = seq
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                0 => ChannelOp::Open,
+                1 => ChannelOp::TopUp(10_000),
+                2 => ChannelOp::Voucher((i as u64) + 1, 50_000),
+                3 => ChannelOp::Close((i as u64) + 1, 50_000),
+                _ => ChannelOp::Settle,
+            })
+            .collect();
+        prop_assert!(simulate_channel_sequence(&ops));
+    }
+}
+
+#[test]
+fn channel_model_rejects_replay_and_stale_nonce() {
+    let mut model = ChannelModel::new();
+    assert!(model.apply(ChannelOp::Open));
+    assert!(model.apply(ChannelOp::Voucher(1, 10_000)));
+    // Replay of the same nonce must be rejected.
+    assert!(!model.apply(ChannelOp::Voucher(1, 20_000)));
+    // Stale (lower) nonce must be rejected.
+    assert!(!model.apply(ChannelOp::Voucher(0, 20_000)));
+    // Over-amount beyond deposit must be rejected.
+    assert!(!model.apply(ChannelOp::Voucher(2, 200_000)));
+    // Settle before close must be rejected.
+    assert!(!model.apply(ChannelOp::Settle));
+    // Valid close then settle succeeds.
+    assert!(model.apply(ChannelOp::Close(2, 50_000)));
+    assert!(model.apply(ChannelOp::Settle));
+}
+
+#[test]
+fn channel_contract_rejects_replay_and_stale_nonce() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (v1, s1) = create_voucher_and_signature(&env, channel_id, 50_000, 2);
+    client.close_channel(&provider, &channel_id, &v1, &s1);
+
+    // Replay of the same nonce must be rejected.
+    let res = client.try_close_channel(&payer, &channel_id, &v1, &s1);
+    assert!(res.is_err());
+
+    // Stale (lower) nonce must be rejected.
+    let (v2, s2) = create_voucher_and_signature(&env, channel_id, 60_000, 1);
+    let res = client.try_close_channel(&payer, &channel_id, &v2, &s2);
+    assert!(res.is_err());
+}
+
+#[test]
+fn channel_contract_rejects_over_amount_voucher() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 200_000, 1);
+    let res = client.try_close_channel(&provider, &channel_id, &voucher, &signature);
+    assert!(res.is_err());
+}
+
+#[test]
+fn channel_contract_rejects_settle_before_close() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    // Channel was never closed; force_close must be rejected.
+    let res = client.try_force_close(&payer, &channel_id);
+    assert!(res.is_err());
+}
+
+#[test]
+fn channel_contract_transitions_open_close_settle() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 50_000, 1);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+    let closing = client.get_channel(&channel_id).unwrap();
+    assert!(closing.closing_at > 0);
+
+    env.ledger().with_mut(|li| li.timestamp += 24 * 60 * 60 + 1);
+    client.force_close(&payer, &channel_id);
+    assert!(client.get_channel(&channel_id).is_none());
+    assert_eq!(token.balance(&provider), 50_000);
+    assert_eq!(token.balance(&client.address), 0);
+}
+
+// ===========================================================================
+// #1102 — payment-channel voucher key rotation
+// ===========================================================================
+
+#[test]
+fn rotate_voucher_key_updates_signer_and_checkpoints_nonce() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 40_000, 5);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let new_key = BytesN::from_array(&env, &[2u8; 32]);
+    client.rotate_voucher_key(&payer, &channel_id, &new_key);
+
+    let channel = client.get_channel(&channel_id).unwrap();
+    assert_eq!(channel.voucher_key, new_key);
+    assert_eq!(channel.nonce, 5);
+}
+
+#[test]
+#[should_panic(expected = "not a channel participant")]
+fn rotate_voucher_key_rejects_non_payer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let new_key = BytesN::from_array(&env, &[2u8; 32]);
+    client.rotate_voucher_key(&mallory, &channel_id, &new_key);
+}
+
+#[test]
+fn rotate_voucher_key_allows_same_key() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    client.rotate_voucher_key(&payer, &channel_id, &key);
+    assert_eq!(client.get_channel(&channel_id).unwrap().voucher_key, key);
+}
+
+#[test]
+fn rotate_voucher_key_rejects_old_key_vouchers_after_rotation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _old_key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let new_key = BytesN::from_array(&env, &[2u8; 32]);
+    client.rotate_voucher_key(&payer, &channel_id, &new_key);
+
+    // A voucher signed with the old key must be rejected.
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 50_000, 1);
+    let res = client.try_close_channel(&provider, &channel_id, &voucher, &signature);
+    assert!(res.is_err());
+}
+
+#[test]
+fn rotate_voucher_key_accepts_new_key_voucher_above_checkpoint() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 40_000, 5);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let new_key = BytesN::from_array(&env, &[2u8; 32]);
+    client.rotate_voucher_key(&payer, &channel_id, &new_key);
+
+    // Nonce above the checkpoint is accepted.
+    let (voucher2, signature2) = create_voucher_and_signature(&env, channel_id, 60_000, 6);
+    client.close_channel(&provider, &channel_id, &voucher2, &signature2);
+    assert_eq!(client.get_channel(&channel_id).unwrap().nonce, 6);
+}
+
+#[test]
+fn rotate_voucher_key_rejects_nonce_at_or_below_checkpoint() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 40_000, 5);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let new_key = BytesN::from_array(&env, &[2u8; 32]);
+    client.rotate_voucher_key(&payer, &channel_id, &new_key);
+
+    // Nonce equal to the checkpoint must be rejected.
+    let (voucher2, signature2) = create_voucher_and_signature(&env, channel_id, 50_000, 5);
+    let res = client.try_close_channel(&provider, &channel_id, &voucher2, &signature2);
+    assert!(res.is_err());
+}
+
+#[test]
+fn rotate_voucher_key_handles_boundary_nonce_values() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let new_key = BytesN::from_array(&env, &[2u8; 32]);
+    client.rotate_voucher_key(&payer, &channel_id, &new_key);
+
+    // Nonce 0 at the initial checkpoint must be rejected.
+    let (v0, s0) = create_voucher_and_signature(&env, channel_id, 10_000, 0);
+    let res = client.try_close_channel(&provider, &channel_id, &v0, &s0);
+    assert!(res.is_err());
+
+    // Nonce 1 is the first acceptable value.
+    let (v1, s1) = create_voucher_and_signature(&env, channel_id, 10_000, 1);
+    client.close_channel(&provider, &channel_id, &v1, &s1);
+    assert_eq!(client.get_channel(&channel_id).unwrap().nonce, 1);
+}
+
+// ===========================================================================
+// #1103 — payment-channel settlement preview
+// ===========================================================================
+
+#[test]
+fn settlement_preview_reports_eligible_open_channel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let preview = client.settlement_preview(&channel_id);
+    assert!(preview.eligible);
+    assert_eq!(preview.remaining, 100_000);
+}
+
+#[test]
+fn settlement_preview_reports_remaining_after_voucher() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 40_000, 1);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let preview = client.settlement_preview(&channel_id);
+    assert_eq!(preview.remaining, 60_000);
+}
+
+#[test]
+fn settlement_preview_reports_zero_balance_boundary() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 100_000, 1);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let preview = client.settlement_preview(&channel_id);
+    assert_eq!(preview.remaining, 0);
+}
+
+#[test]
+fn settlement_preview_reports_ineligible_for_stale_nonce() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 40_000, 5);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+
+    let preview = client.settlement_preview_with_voucher(&channel_id, &5u64, &50_000i128);
+    assert!(!preview.eligible);
+}
+
+#[test]
+fn settlement_preview_reports_ineligible_for_insufficient_balance() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let preview = client.settlement_preview_with_voucher(&channel_id, &1u64, &200_000i128);
+    assert!(!preview.eligible);
+}
+
+#[test]
+fn settlement_preview_reports_ineligible_for_settled_channel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let payer = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (channel_id, _token_addr, _token, _stellar, _key) =
+        setup_channel(&env, &client, &admin, &payer, &provider);
+
+    let (voucher, signature) = create_voucher_and_signature(&env, channel_id, 50_000, 1);
+    client.close_channel(&provider, &channel_id, &voucher, &signature);
+    env.ledger().with_mut(|li| li.timestamp += 24 * 60 * 60 + 1);
+    client.force_close(&payer, &channel_id);
+
+    let preview = client.settlement_preview(&channel_id);
+    assert!(!preview.eligible);
+    assert_eq!(preview.remaining, 0);
+}
+
+#[test]
+#[should_panic(expected = "channel not found")]
+fn settlement_preview_rejects_unknown_channel() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _treasury) = setup(&env);
+
+    client.settlement_preview(&9999u64);
+}

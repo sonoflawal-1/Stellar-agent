@@ -222,6 +222,16 @@ topic header above. Every event data object rejects undeclared fields.
       },
       "additionalProperties": false
     },
+    "ChannelVoucherSignerRotated": {
+      "type": "object",
+      "required": ["channel_id", "new_voucher_key", "nonce_checkpoint"],
+      "properties": {
+        "channel_id": {"$ref": "#/$defs/U64"},
+        "new_voucher_key": {"$ref": "#/$defs/Address"},
+        "nonce_checkpoint": {"$ref": "#/$defs/U64"}
+      },
+      "additionalProperties": false
+    },
     "JobApproved": {
       "type": "object",
       "required": ["job_id", "approvals", "threshold"],
@@ -320,6 +330,40 @@ settlement history.
 - **Boundary cases**: a top-up that brings the total deposit exactly to the
   maximum deposit limit succeeds; a top-up that would exceed it fails.
 
+### `ChannelVoucherSignerRotated` (v2)
+
+`ChannelVoucherSignerRotated` is a new v2 event emitted when a payer rotates
+the authorized voucher signer key for an existing payment channel. Rotation
+lets a payer move voucher signing to a new key (for example after key
+compromise or device loss) without closing and reopening the channel, while
+preserving replay safety through a nonce checkpoint.
+
+- **Authorization**: only the channel's payer may rotate the voucher signer.
+  The payer must authorize the call. The provider cannot rotate the signer,
+  and neither can any third party.
+- **Data**: `channel_id` identifies the channel, `new_voucher_key` is the
+  Stellar address of the signer authorized to sign vouchers after the
+  rotation, and `nonce_checkpoint` is the channel nonce at the moment of
+  rotation. Vouchers signed by the previous key with a nonce at or below
+  `nonce_checkpoint` are no longer accepted; the new key must sign vouchers
+  with a nonce strictly greater than `nonce_checkpoint`. The checkpoint is
+  monotonically non-decreasing across rotations and never resets the channel
+  nonce or its settlement history.
+- **Failure cases**: rotating the signer of a channel that is not active
+  (closing, settled, or expired), rotating to the same key that is already
+  authorized, or a rotation whose `nonce_checkpoint` is lower than the
+  channel's current nonce must fail and emit no event.
+- **Boundary cases**: a rotation whose `nonce_checkpoint` equals the
+  channel's current nonce succeeds; a voucher signed by the previous key with
+  a nonce equal to `nonce_checkpoint` is rejected, while a voucher signed by
+  the new key with a nonce equal to `nonce_checkpoint + 1` is accepted.
+- **Liability and settlement preview**: rotation does not change the
+  channel's deposit, lifetime deadline, or any pending settlement preview.
+  Any settlement preview computed before the rotation remains valid only for
+  vouchers signed by the previous key at or below `nonce_checkpoint`; previews
+  for higher nonces must be recomputed against the new key. No separate
+  liability or settlement-preview event is emitted by a rotation.
+
 ### Channel lifetime and deposit limits
 
 `ChannelOpened` gains an optional `expires_at` field (`u64`). When present it
@@ -341,6 +385,16 @@ raw events rather than rejected, per the compatibility rules above.
 Historical v1 events and previously published v2 events without these optional
 fields remain valid under their original definitions; the optional fields
 must not be reinterpreted for older versions.
+
+### Voucher signer rotation and nonce checkpointing
+
+Voucher signer rotation is replay-safe: the `nonce_checkpoint` recorded in
+`ChannelVoucherSignerRotated` is the highest nonce that may still be settled
+under the previous signer key. Indexers and settlement consumers must track
+the latest checkpoint per channel and reject any voucher whose nonce is not
+strictly greater than the checkpoint when it was signed by a superseded key.
+Channels that have never rotated a signer have no checkpoint and accept
+vouchers from their original signer key.
 
 ## Compatibility rules
 

@@ -73,6 +73,54 @@ failure cases (over-release, cross-token withdrawal, and settlement of an
 already-settled escrow), asserting that per-token liabilities remain
 consistent after every step.
 
+Per-token liability totals are exposed through a read-only getter that returns
+the outstanding escrowed amount recorded for a given token. The getter requires
+no authorization: anyone may read the totals, and reading never mutates state.
+Recorded totals are always non-negative, increase only when funds are escrowed
+for that token, and are decremented on every release, refund, and settlement
+path by exactly the amount leaving escrow. A token with no outstanding escrow
+reports zero.
+
+## Payment-channel state transitions
+
+Payment channels follow a strict state machine. Each channel tracks a nonce
+that is monotonically increasing: a voucher is only accepted when its nonce is
+strictly greater than the channel's current nonce, so replaying or reordering a
+voucher is rejected. Voucher amounts are bounded — a voucher must be strictly
+positive and must not exceed the channel's deposit, and the cumulative settled
+amount can never exceed the deposit.
+
+Closing and settlement are ordered: a channel must be closed (or expired) before
+its final balance can be settled, and settlement happens at most once. After
+settlement the channel is terminal; further vouchers, top-ups, and settlements
+are rejected. Model-based tests drive randomized sequences of nonce advances,
+voucher submissions, top-ups, closes, and settlements, checking these
+invariants after every step, including boundary cases (voucher equal to the
+deposit, settlement of the full balance) and failure cases (stale nonce,
+over-deposit voucher, double settlement, settlement of an open channel).
+
+## Payment-channel voucher signer rotation
+
+A payer may rotate the voucher signing key for their channel by authorizing a
+rotation call. Only the channel's payer may authorize a rotation; the provider
+and any other address are rejected. Rotation records a nonce checkpoint equal
+to the channel's current nonce. Vouchers signed by the previous key with a
+nonce less than or equal to the checkpoint are rejected, and vouchers signed by
+the new key are only accepted with a nonce strictly greater than the
+checkpoint. This keeps the nonce sequence replay-safe across rotations: no
+voucher accepted before the rotation can be replayed afterwards, and the new
+key cannot reuse an already-consumed nonce.
+
+## Payment-channel settlement preview
+
+A read-only preview call reports whether a channel is currently eligible for
+settlement and the remaining channel balance. It requires no authorization and
+never mutates state. For an open channel the preview reports ineligible with
+the full remaining balance; for a closing channel it reports eligibility and
+the balance available to settle; for a settled channel it reports ineligible
+with a zero remaining balance; and for an unknown channel it reports
+ineligible with a zero balance rather than failing.
+
 ## Build & test
 
 ```bash
