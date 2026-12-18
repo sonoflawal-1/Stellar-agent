@@ -7,6 +7,9 @@ use soroban_sdk::{
 const MAX_METADATA_URI_LEN: u32 = 256; // prevents storage-griefing via oversized URI (#320)
 const EVENT_VERSION: u32 = 2;
 
+/// Maximum number of agents returned in a single `list_agents` call.
+const MAX_AGENT_PAGE_SIZE: u32 = 50;
+
 // Soroban rent constants (#322).
 // LEDGER_BUMP  — target TTL after every write/read (~30 days at ~5 s/ledger).
 // LEDGER_THRESHOLD — minimum TTL before we bother bumping on a read (1 ledger
@@ -41,11 +44,11 @@ pub enum Error {
     /// The agent has reached the maximum number of delegates allowed. (#1045)
     MaxDelegatesReached = 6,
     /// The supplied metadata URI is empty. (#782)
-    UriEmpty = 6,
+    UriEmpty = 7,
     /// The supplied metadata URI exceeds `MAX_METADATA_URI_LEN`. (#782)
-    UriTooLong = 7,
+    UriTooLong = 8,
     /// The supplied metadata URI is malformed (e.g. invalid UTF-8). (#782)
-    InvalidUri = 8,
+    InvalidUri = 9,
 }
 
 /// A registered agent in the MARC agent-identity registry.
@@ -128,6 +131,8 @@ enum DataKey {
     AuthorizedIssuer(Address),
     /// Ordered badge tags stored for an agent so deregistration can remove them.
     BadgeTags(u64),
+    /// #935 — pending proposed owner for the two-step ownership transfer.
+    PendingOwner(u64),
 }
 
 // --- Events ---
@@ -170,6 +175,18 @@ pub struct OwnerTransferred {
     #[topic]
     pub old_owner: Address,
     pub new_owner: Address,
+    pub agent_id: u64,
+}
+
+/// #935 — Emitted when the current owner proposes a new owner for an agent.
+/// The proposed new owner must call `accept_owner` to complete the transfer.
+#[contractevent]
+pub struct OwnerProposed {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub current_owner: Address,
+    pub proposed_owner: Address,
     pub agent_id: u64,
 }
 
@@ -473,14 +490,21 @@ impl AgentIdentityContract {
         .publish(&env);
     }
 
-    /// Transfer ownership of an agent to a new wallet. Both the current owner
-    /// and the new owner must authorize the transfer.
-    pub fn update_owner(env: Env, caller: Address, id: u64, new_owner: Address) {
+    /// Propose a transfer of agent ownership to a new wallet (step 1 of 2).
+    ///
+    /// The current owner calls this to nominate `new_owner`. The nomination is
+    /// stored under `DataKey::PendingOwner(id)`. The transfer is not final
+    /// until the nominated address calls `accept_owner`.
+    ///
+    /// # Panics
+    /// - `"agent not found"` if no agent exists for `id`.
+    /// - `"not agent owner"` if `caller` is not the current owner.
+    /// - `"new owner already registered"` if `new_owner` already owns an agent.
+    ///
+    /// Emits an `OwnerProposed` event.
+    pub fn propose_owner(env: Env, caller: Address, id: u64, new_owner: Address) {
         caller.require_auth();
-        if new_owner != caller {
-            new_owner.require_auth();
-        }
-        let mut agent: Agent = env
+        let agent: Agent = env
             .storage()
             .persistent()
             .get(&DataKey::Agent(id))
@@ -497,22 +521,76 @@ impl AgentIdentityContract {
         }
         env.storage()
             .persistent()
+            .set(&DataKey::PendingOwner(id), &new_owner);
+
+        OwnerProposed {
+            version: EVENT_VERSION,
+            current_owner: caller,
+            proposed_owner: new_owner,
+            agent_id: id,
+        }
+        .publish(&env);
+    }
+
+    /// Accept a pending ownership transfer (step 2 of 2).
+    ///
+    /// The nominated address (set by a prior `propose_owner` call) calls this
+    /// to complete the transfer. On success the caller becomes the new owner,
+    /// all previous delegates are invalidated, and the pending nomination is
+    /// cleared.
+    ///
+    /// # Panics
+    /// - `"agent not found"` if no agent exists for `id`.
+    /// - `"no pending transfer"` if `propose_owner` was never called for `id`.
+    /// - `"not the proposed owner"` if `caller` is not the nominated address.
+    /// - `"new owner already registered"` if `caller` already owns an agent
+    ///   (double-registered between proposal and acceptance).
+    ///
+    /// Emits an `OwnerTransferred` event.
+    pub fn accept_owner(env: Env, caller: Address, id: u64) {
+        caller.require_auth();
+        let mut agent: Agent = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Agent(id))
+            .unwrap_or_else(|| panic!("agent not found"));
+        let pending: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingOwner(id))
+            .unwrap_or_else(|| panic!("no pending transfer"));
+        if caller != pending {
+            panic!("not the proposed owner");
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::OwnerToId(caller.clone()))
+        {
+            panic_with_error!(&env, Error::AlreadyRegistered);
+        }
+
+        // Clear the pending nomination.
+        env.storage().persistent().remove(&DataKey::PendingOwner(id));
+
+        // Update ownership mappings.
+        env.storage()
+            .persistent()
             .remove(&DataKey::OwnerToId(agent.owner.clone()));
         env.storage()
             .persistent()
-            .set(&DataKey::OwnerToId(new_owner.clone()), &id);
+            .set(&DataKey::OwnerToId(caller.clone()), &id);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::OwnerToId(new_owner.clone()), LEDGER_THRESHOLD, LEDGER_BUMP);
-        agent.owner = new_owner.clone();
+            .extend_ttl(&DataKey::OwnerToId(caller.clone()), LEDGER_THRESHOLD, LEDGER_BUMP);
+        let old_owner = agent.owner.clone();
+        agent.owner = caller.clone();
         env.storage().persistent().set(&DataKey::Agent(id), &agent);
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::Agent(id), LEDGER_THRESHOLD, LEDGER_BUMP);
 
-        // #1045 — Invalidate all delegates granted by the previous owner so a
-        // stale delegate cannot act on the agent after ownership changes. The
-        // new owner must re-grant any delegates they wish to use.
+        // #1045 — Invalidate all delegates granted by the previous owner.
         let old_delegates: Vec<Address> = env
             .storage()
             .persistent()
@@ -526,18 +604,48 @@ impl AgentIdentityContract {
         env.storage().persistent().remove(&DataKey::DelegateIndex(id));
 
         OwnerTransferred {
-=======
             version: EVENT_VERSION,
-            old_owner: caller,
-            new_owner,
+            old_owner,
+            new_owner: caller,
             agent_id: id,
         }
         .publish(&env);
     }
 
-    /// Backward-compatible alias for `update_owner`.
+    /// Deprecated — use `propose_owner` + `accept_owner` instead.
+    ///
+    /// This entry point previously combined both steps of an ownership
+    /// transfer into a single transaction. It has been replaced by the safer
+    /// two-step flow to prevent accidental or malicious misdirection of
+    /// ownership. Calling this function will always panic with a migration
+    /// note.
+    ///
+    /// # Migration
+    /// Replace:
+    /// ```
+    /// contract.update_owner(caller, id, new_owner)
+    /// ```
+    /// With:
+    /// ```
+    /// // Step 1 (current owner):
+    /// contract.propose_owner(caller, id, new_owner)
+    /// // Step 2 (new owner, in a separate transaction):
+    /// contract.accept_owner(new_owner, id)
+    /// ```
+    #[allow(unused_variables)]
+    pub fn update_owner(env: Env, caller: Address, id: u64, new_owner: Address) {
+        panic!(
+            "update_owner is deprecated: use propose_owner + accept_owner (#935)"
+        );
+    }
+
+    /// Deprecated alias for `update_owner`. See `update_owner` for the
+    /// migration guide.
+    #[allow(unused_variables)]
     pub fn transfer_owner(env: Env, caller: Address, id: u64, new_owner: Address) {
-        Self::update_owner(env, caller, id, new_owner);
+        panic!(
+            "transfer_owner is deprecated: use propose_owner + accept_owner (#935)"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -577,7 +685,7 @@ impl AgentIdentityContract {
             .persistent()
             .get(&index_key)
             .unwrap_or_else(|| Vec::new(&env));
-        if delegates.len() >= MAX_DELEGATES as usize {
+        if delegates.len() >= Self::MAX_DELEGATES as u32 {
             panic_with_error!(&env, Error::MaxDelegatesReached);
         }
 
