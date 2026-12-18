@@ -93,6 +93,12 @@
     "license": {
       "type": "string",
       "maxLength": 64
+    },
+    "visibility": {
+      "type": "string",
+      "enum": ["public", "private", "restricted"],
+      "default": "public",
+      "description": "Optional hint describing the intended visibility of this off-chain metadata document. This is advisory only: it guides off-chain consumers (indexers, gateways, UIs) and is not enforced on-chain. All on-chain job data (job parameters, status, participants, amounts, and the metadata_uri/CID reference itself) is public and readable by anyone. 'public' means the document may be freely indexed and displayed; 'private' means consumers should avoid indexing or displaying the document beyond the requesting parties; 'restricted' means access should be limited to authorized parties (e.g. job participants) per the agent's own authorization rules. Authorization for restricted documents is enforced off-chain by the metadata host, not by this schema or the contracts."
     }
   }
 }

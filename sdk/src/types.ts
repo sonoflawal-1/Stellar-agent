@@ -146,6 +146,70 @@ export interface Job {
   created_at: bigint;
   /** Unix timestamp of the last state change. */
   updated_at: bigint;
+  /**
+   * Optional visibility hint for off-chain metadata associated with this job
+   * (#1106).
+   *
+   * NOTE: All on-chain job fields (including `description`, `deliverable`,
+   * `deliverable_hash`, and the parties above) are **public ledger data** and
+   * are readable by anyone. This hint does not and cannot make on-chain data
+   * private; it only guides how off-chain metadata (e.g. the document at
+   * `deliverable` or an external metadata service) should be handled by SDK
+   * consumers and tooling.
+   *
+   * Defaults to `"public"` when omitted.
+   */
+  metadata_visibility?: JobMetadataVisibility;
+}
+
+/**
+ * Visibility hint for off-chain metadata attached to a job (#1106).
+ *
+ * These values are advisory only. They never restrict access to on-chain
+ * fields, which are always public, and they are not enforced by the
+ * contracts. They exist so that off-chain metadata handlers (indexers, UIs,
+ * SDK helpers) can apply consistent handling rules.
+ *
+ * - `"public"` — off-chain metadata may be freely published and cached.
+ * - `"restricted"` — off-chain metadata should only be shared with the job's
+ *   client, provider, and evaluator (or parties they explicitly authorize).
+ * - `"private"` — off-chain metadata should not be published; only the job's
+ *   client and provider may access it.
+ *
+ * ### Expected behaviour
+ * - Unknown values are rejected by {@link normalizeJobMetadataVisibility}.
+ * - Omitting the hint is equivalent to `"public"`.
+ *
+ * ### Authorization rules
+ * - The hint is set by the job's client at creation time and is immutable
+ *   afterwards; only the client may choose it.
+ * - The hint does not grant or revoke any on-chain authorization. Contract
+ *   calls remain governed by the existing client/provider/evaluator rules.
+ */
+export type JobMetadataVisibility = "public" | "restricted" | "private";
+
+/**
+ * Normalise a {@link JobMetadataVisibility} hint, defaulting to `"public"`
+ * when omitted (#1106).
+ *
+ * @param visibility - The hint to normalise, or `undefined`/`null` to default.
+ * @throws {Error} If the value is not one of `"public"`, `"restricted"`, or
+ *   `"private"`.
+ */
+export function normalizeJobMetadataVisibility(
+  visibility: JobMetadataVisibility | null | undefined,
+): JobMetadataVisibility {
+  if (visibility === null || visibility === undefined) return "public";
+  if (
+    visibility !== "public" &&
+    visibility !== "restricted" &&
+    visibility !== "private"
+  ) {
+    throw new Error(
+      `invalid job metadata visibility: expected "public", "restricted", or "private"`,
+    );
+  }
+  return visibility;
 }
 
 /**
@@ -162,6 +226,15 @@ export interface CreateJobOptions {
   slaDeadline?: bigint;
   /** Penalty in basis points per overdue hour. Encoded as `u32`. Default `0`. */
   penaltyBpsPerHour?: number;
+  /**
+   * Optional visibility hint for off-chain metadata associated with the job
+   * (#1106). Defaults to `"public"`.
+   *
+   * This is advisory only: all on-chain job fields are public ledger data and
+   * remain readable by anyone regardless of this hint. Only the job's client
+   * may set it, and it is immutable once the job is created.
+   */
+  metadataVisibility?: JobMetadataVisibility;
 }
 
 /**
@@ -235,6 +308,21 @@ export interface MarcConfig {
   pollTimeoutMs?: number;
   /** Optional callback fired after each successful on-chain transaction. */
   onTx?: (hash: string, method: string) => void;
+  /**
+   * Optional maximum number of concurrent in-flight RPC requests (#1106).
+   *
+   * When set, the client limits how many RPC calls are dispatched at once,
+   * queueing excess calls until a slot frees up. Must be a positive integer;
+   * values below `1` are rejected. When omitted, no client-side limit is
+   * applied.
+   */
+  maxConcurrentRequests?: number;
+  /**
+   * Optional maximum number of items returned per paginated list page
+   * (#1106). Must be a positive integer; values below `1` are rejected.
+   * When omitted, the server-side default is used.
+   */
+  maxPageSize?: number;
   /**
    * Optional retry policy applied to transient RPC failures (#1113).
    *

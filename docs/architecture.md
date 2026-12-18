@@ -267,6 +267,73 @@ can finalize after it; settlement pays the provider the latest accepted
 amount and returns the unused deposit to the payer. If no voucher is submitted,
 the payer can reclaim the full deposit after the same timeout.
 
+### Active Channel Top-Ups
+
+A payer may add funds to an open channel without closing it. `top_up_channel`
+transfers additional tokens of the channel's original token into escrow and
+increases the channel's deposit. Top-ups deliberately do **not** reset the
+channel nonce, the highest accepted voucher amount, or any settlement history:
+vouchers already issued remain valid, and the provider's cumulative claim is
+unchanged. Only the payer (the channel's `payer` address) may top up, and the
+channel must still be active (not closed, not expired, and not past its
+maximum lifetime). Top-ups are rejected once a close has been initiated, since
+the challenge window is already settling a fixed deposit. The amount must be
+strictly positive and must not push the total deposit above the configured
+maximum deposit cap.
+
+### Channel Lifetime and Deposit Caps
+
+The contract admin configures two global bounds that apply to every newly
+opened channel:
+
+- **Maximum lifetime** — `open_channel` rejects any requested expiry further
+  in the future than `max_channel_lifetime` seconds from the current ledger
+  timestamp. Channels that reach their expiry can no longer accept vouchers or
+  top-ups and may be finalized by either participant.
+- **Maximum deposit** — `open_channel` (and `top_up_channel`) reject deposits
+  that would exceed `max_channel_deposit` in the channel token's smallest
+  unit.
+
+Both limits are set through admin-only setters and are validated to be
+non-zero. Existing channels are unaffected by later changes to the limits;
+the bounds are enforced at open time and on each top-up. Authorization for
+these setters is restricted to the contract admin, matching the other
+protocol-wide configuration calls.
+
+### Cross-Token Escrow Accounting
+
+Escrow is tracked per token, never as a single aggregate balance. Every path
+that moves funds — `create_job`, `create_job_multi_eval`, `complete`,
+`cancel`, `approve_job`, channel `open_channel`, `top_up_channel`,
+`close_channel`, and `force_close` — updates a per-token liability counter
+alongside the actual token transfer. The invariant is that, for each token,
+the contract's on-chain balance is always greater than or equal to the sum of
+all outstanding liabilities for that token (job escrows plus channel
+deposits). Property tests exercise arbitrary sequences of operations across
+multiple tokens to confirm that no path can credit one token's liability from
+another token's balance, and that refunds and payouts never exceed the
+liabilities recorded for the token being transferred.
+
+## Job Metadata Visibility Hints
+
+Jobs carry an optional `metadata_visibility` hint that tells off-chain indexers
+and dashboards how the job's free-form metadata URI should be treated. The hint
+is advisory only: it does not encrypt anything and does not change what is
+stored on-chain.
+
+- `Public` (default) — metadata may be displayed and indexed freely.
+- `Unlisted` — metadata should not be surfaced in public listings, though it
+  remains readable by anyone who knows the URI.
+- `Private` — metadata is intended for the job's participants only; indexers
+  should not cache or display it.
+
+Regardless of the hint, the following job fields are **always public on-chain
+data** and are readable by any caller: job id, buyer, provider, evaluator(s),
+token address, budget, status, timestamps, and the metadata URI itself. The
+visibility hint is set by the buyer at job creation and can only be changed by
+the buyer while the job is still open; it is never interpreted by the contract
+for authorization decisions.
+
 ## Layer Sequence Diagrams
 
 End-to-end sequence diagrams for each of the three protocol layers, showing how the Buyer, Seller, Soroban smart contracts, and x402 Facilitators interact.
