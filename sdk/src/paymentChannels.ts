@@ -169,6 +169,126 @@ export interface ChannelSummary {
   voucherPublicKey: string;
   latestNonce: bigint;
   latestAmount: bigint;
+  /** Total amount deposited into the channel, including top-ups. */
+  totalDeposit?: bigint;
+  /** Ledger timestamp (seconds) at which the channel was opened. */
+  openedAt?: bigint;
+  /** Ledger timestamp (seconds) after which the channel can no longer be used. */
+  expiresAt?: bigint;
+}
+
+/**
+ * Configurable limits applied to newly opened payment channels.
+ *
+ * - `maxLifetimeSeconds`: maximum allowed lifetime of a new channel, measured
+ *   from the opening ledger timestamp. Must be a positive integer.
+ * - `maxDeposit`: maximum allowed initial deposit (and cumulative deposit) for
+ *   a new channel, expressed in the channel asset's smallest unit. Must be a
+ *   non-negative integer.
+ */
+export interface ChannelLimits {
+  maxLifetimeSeconds: bigint;
+  maxDeposit: bigint;
+}
+
+/**
+ * Default channel limits used when the contract has not configured explicit
+ * values. These mirror the contract defaults and are intentionally
+ * conservative.
+ */
+export const DEFAULT_CHANNEL_LIMITS: ChannelLimits = {
+  maxLifetimeSeconds: 30n * 24n * 60n * 60n, // 30 days
+  maxDeposit: (1n << 63n) - 1n,
+};
+
+/**
+ * Validates channel limit configuration.
+ *
+ * Throws when `maxLifetimeSeconds` is not a positive integer or when
+ * `maxDeposit` is negative.
+ */
+export function validateChannelLimits(limits: ChannelLimits): ChannelLimits {
+  if (limits.maxLifetimeSeconds <= 0n) {
+    throw new Error("maxLifetimeSeconds must be a positive integer");
+  }
+  if (limits.maxDeposit < 0n) {
+    throw new Error("maxDeposit must be a non-negative integer");
+  }
+  return limits;
+}
+
+/**
+ * Validates that a new channel's lifetime and deposit satisfy the configured
+ * limits.
+ *
+ * Authorization: this is a pure validation helper; the contract enforces the
+ * same rules on-chain when a channel is opened. Callers should surface the
+ * thrown error before submitting a transaction.
+ */
+export function assertChannelWithinLimits(
+  openedAt: bigint,
+  expiresAt: bigint,
+  deposit: bigint,
+  limits: ChannelLimits = DEFAULT_CHANNEL_LIMITS,
+): void {
+  validateChannelLimits(limits);
+  if (expiresAt <= openedAt) {
+    throw new Error("channel expiry must be after its opening time");
+  }
+  if (expiresAt - openedAt > limits.maxLifetimeSeconds) {
+    throw new Error("channel lifetime exceeds configured maximum");
+  }
+  if (deposit < 0n) {
+    throw new Error("channel deposit must be non-negative");
+  }
+  if (deposit > limits.maxDeposit) {
+    throw new Error("channel deposit exceeds configured maximum");
+  }
+}
+
+/**
+ * Validates a top-up amount for an active payment channel.
+ *
+ * Top-ups increase the channel's total deposit without resetting the channel
+ * nonce or settlement history. The amount must be a strictly positive integer
+ * that keeps the cumulative deposit within the configured maximum.
+ *
+ * Authorization: only the channel payer may submit a top-up. This helper does
+ * not check authorization; the contract verifies the payer signature on-chain.
+ */
+export function validateTopUpAmount(
+  amount: bigint,
+  currentDeposit: bigint,
+  limits: ChannelLimits = DEFAULT_CHANNEL_LIMITS,
+): bigint {
+  validateChannelLimits(limits);
+  if (amount <= 0n) {
+    throw new Error("top-up amount must be a positive integer");
+  }
+  if (currentDeposit < 0n) {
+    throw new Error("current deposit must be non-negative");
+  }
+  const nextDeposit = currentDeposit + amount;
+  if (nextDeposit > limits.maxDeposit) {
+    throw new Error("top-up would exceed configured maximum deposit");
+  }
+  return nextDeposit;
+}
+
+/**
+ * Returns whether a channel is still active at the given ledger timestamp.
+ *
+ * A channel is active while `openedAt <= now < expiresAt`. Top-ups are only
+ * permitted on active channels.
+ */
+export function isChannelActive(
+  channel: Pick<ChannelSummary, "openedAt" | "expiresAt">,
+  now: bigint,
+): boolean {
+  if (channel.openedAt === undefined || channel.expiresAt === undefined) {
+    return true;
+  }
+  return now >= channel.openedAt && now < channel.expiresAt;
 }
 
 /**

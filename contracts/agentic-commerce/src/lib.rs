@@ -39,6 +39,18 @@ pub enum Error {
     DuplicateEvaluator = 17,
     EvaluatorWeightOverflow = 18,
     NotMultiEvaluatorJob = 19,
+    /// #1104 — caller is not the channel's payer.
+    NotPayer = 20,
+    /// #1104 — the channel is closing or has been settled and cannot be topped up.
+    ChannelNotActive = 21,
+    /// #1104 — top-up amount must be strictly positive.
+    InvalidTopUpAmount = 22,
+    /// #1105 — channel lifetime would exceed the configured maximum.
+    ChannelLifetimeExceeded = 23,
+    /// #1105 — channel deposit would exceed the configured maximum.
+    ChannelDepositExceeded = 24,
+    /// #1106 — metadata visibility hint is not a recognised value.
+    InvalidMetadataVisibility = 25,
 }
 
 /// Lifecycle states for a job escrow.
@@ -164,6 +176,30 @@ pub struct PaymentChannel {
     pub voucher_key: soroban_sdk::BytesN<32>,
 }
 
+/// #1106 — Optional visibility hint for off-chain job metadata.
+///
+/// This is a *hint only*. All job fields stored on-chain (`description`,
+/// `deliverable`, `deliverable_hash`, parties, amounts, timestamps) remain
+/// public and readable by anyone via `get_job()` and the emitted events.
+/// The hint merely tells off-chain indexers/relayers how the metadata URI
+/// referenced by the job is intended to be handled.
+///
+/// | Variant  | u32 | Meaning                                              |
+/// |----------|-----|------------------------------------------------------|
+/// | Public   | 0   | Metadata may be freely indexed and republished.      |
+/// | Private  | 1   | Metadata should not be republished; access-gated.   |
+/// | Encrypted| 2   | Metadata is encrypted; only key holders can read it. |
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobMetadataVisibility {
+    /// 0 — metadata is public and may be indexed/republished.
+    Public,
+    /// 1 — metadata is private; indexers should not republish it.
+    Private,
+    /// 2 — metadata is encrypted; only key holders can decrypt it.
+    Encrypted,
+}
+
 /// Metadata stored for each whitelisted token.
 #[contracttype]
 #[derive(Clone)]
@@ -257,10 +293,15 @@ enum DataKey {
     RewardAccount(Address, Address),
     /// Ordered job ids per status for paginated list getters (#1032).
     StatusIndex(JobStatus),
+    /// #1105 — admin-configured maximum lifetime (seconds) for new channels.
+    MaxChannelLifetime,
+    /// #1105 — admin-configured maximum deposit for new channels.
+    MaxChannelDeposit,
+    /// #1106 — optional visibility hint for a job's off-chain metadata.
+    JobMetadataVisibility(u64),
+    /// #1107 — independent per-token escrow liability accounting.
+    TokenLiability(Address),
 }
-
-/// Event version tag, incremented when the XDR schema changes.
-pub const EVENT_VERSION: u32 = 2;
 
 const DEFAULT_FEE_BPS: u32 = 100; // 1%
 const DEFAULT_TREASURY_SPLIT: TreasurySplit = TreasurySplit {
@@ -287,6 +328,12 @@ const DEFAULT_MULTI_EVAL_THRESHOLD: i128 = i128::MAX;
 const CHANNEL_DISPUTE_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// #698 — maximum number of jobs that may be created in a single atomic batch.
 const MAX_BATCH_SIZE: u32 = 10;
+/// #1105 — default maximum lifetime for a new payment channel (30 days).
+const DEFAULT_MAX_CHANNEL_LIFETIME: u64 = 30 * 24 * 60 * 60;
+/// #1105 — default maximum deposit for a new payment channel.
+const DEFAULT_MAX_CHANNEL_DEPOSIT: i128 = 1_000_000_000_000_000; // 1e15 atomic units
+/// #1105 — hard upper bound on the configurable channel lifetime (365 days).
+const HARD_MAX_CHANNEL_LIFETIME: u64 = 365 * 24 * 60 * 60;
 
 // --- Events ---
 
@@ -406,8 +453,6 @@ pub struct SlaPenaltyApplied {
 #[contractevent]
 pub struct JobDisputed {
     #[topic]
-    pub version: u32,
-    #[topic]
     pub client: Address,
     pub job_id: u64,
     pub timestamp: u64,
@@ -416,8 +461,6 @@ pub struct JobDisputed {
 /// Emitted when the contract is emergency-paused.
 #[contractevent]
 pub struct Paused {
-    #[topic]
-    pub version: u32,
     #[topic]
     pub admin: Address,
     pub timestamp: u64,
@@ -581,6 +624,29 @@ pub struct ChannelSettled {
     pub channel_id: u64,
     pub amount: i128,
     pub refund: i128,
+}
+
+/// #1104 — Emitted when a payer tops up an active payment channel.
+#[contractevent]
+pub struct ChannelToppedUp {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub payer: Address,
+    pub channel_id: u64,
+    pub amount: i128,
+    pub new_deposit: i128,
+}
+
+/// #1106 — Emitted when a job's metadata visibility hint is set.
+#[contractevent]
+pub struct JobMetadataVisibilitySet {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub client: Address,
+    pub job_id: u64,
+    pub visibility: u32,
 }
 
 #[contractevent]
@@ -761,6 +827,44 @@ impl AgenticCommerceContract {
             signature,
         );
     }
+
+    /// #1105 — Read the configured maximum channel lifetime (seconds).
+    fn max_channel_lifetime(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxChannelLifetime)
+            .unwrap_or(DEFAULT_MAX_CHANNEL_LIFETIME)
+    }
+
+    /// #1105 — Read the configured maximum channel deposit.
+    fn max_channel_deposit(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxChannelDeposit)
+            .unwrap_or(DEFAULT_MAX_CHANNEL_DEPOSIT)
+    }
+
+    /// #1107 — Increase the tracked escrow liability for `token` by `amount`.
+    fn add_token_liability(env: &Env, token: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = DataKey::TokenLiability(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let updated = current.checked_add(amount).expect("token liability overflow");
+        env.storage().persistent().set(&key, &updated);
+    }
+
+    /// #1107 — Decrease the tracked escrow liability for `token` by `amount`.
+    fn sub_token_liability(env: &Env, token: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = DataKey::TokenLiability(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let updated = current.checked_sub(amount).expect("token liability underflow");
+        env.storage().persistent().set(&key, &updated);
+    }
 }
 
 #[contractimpl]
@@ -789,6 +893,13 @@ impl AgenticCommerceContract {
         env.storage()
             .instance()
             .set(&DataKey::MultiEvalThreshold, &DEFAULT_MULTI_EVAL_THRESHOLD);
+        // #1105 — install default channel caps.
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxChannelLifetime, &DEFAULT_MAX_CHANNEL_LIFETIME);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxChannelDeposit, &DEFAULT_MAX_CHANNEL_DEPOSIT);
 
         // #31 — emit Initialized event so indexers can track contract setup.
         Initialized {
@@ -914,7 +1025,6 @@ impl AgenticCommerceContract {
         }
         env.storage().instance().set(&DataKey::ChannelsPaused, &false);
         ChannelsUnpaused {
-            version: EVENT_VERSION,
             admin: caller,
             timestamp: env.ledger().timestamp(),
         }
@@ -1021,6 +1131,8 @@ impl AgenticCommerceContract {
         // failing fast here instead of with a confusing error later.
         token_client.balance(&contract_addr);
         token_client.transfer(&client_addr, &contract_addr, &budget);
+        // #1107 — record the escrow liability for this token.
+        Self::add_token_liability(&env, &token, budget);
 
         let now = env.ledger().timestamp();
         let job = Job {
@@ -1181,6 +1293,8 @@ impl AgenticCommerceContract {
             // Sanity check (#17): `balance()` panics if `token` isn't a real SAC.
             token_client.balance(&contract_addr);
             token_client.transfer(&client, &contract_addr, &total);
+            // #1107 — track liability independently per token.
+            Self::add_token_liability(&env, &token_addr, total);
             t += 1;
         }
 
@@ -1322,6 +1436,8 @@ impl AgenticCommerceContract {
         let contract_addr = env.current_contract_address();
         token_client.balance(&contract_addr);
         token_client.transfer(&client_addr, &contract_addr, &budget);
+        // #1107 — record the escrow liability for this token.
+        Self::add_token_liability(&env, &token, budget);
 
         let now = env.ledger().timestamp();
         let primary_evaluator = evaluators.get(0).unwrap();
@@ -1480,6 +1596,8 @@ impl AgenticCommerceContract {
         let contract_addr = env.current_contract_address();
         token_client.balance(&contract_addr);
         token_client.transfer(&client_addr, &contract_addr, &budget);
+        // #1107 — record the escrow liability for this token.
+        Self::add_token_liability(&env, &token, budget);
 
         let now = env.ledger().timestamp();
         let primary_evaluator = evaluators.get(0).unwrap();
@@ -1673,6 +1791,8 @@ impl AgenticCommerceContract {
             let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
             token_client.transfer(&contract_addr, &treasury, &fee);
         }
+        // #1107 — the full budget has left escrow for this token.
+        Self::sub_token_liability(&env, &job.token, job.budget);
 
         JobCompleted {
             version: EVENT_VERSION,
@@ -1827,6 +1947,8 @@ impl AgenticCommerceContract {
             let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
             token_client.transfer(&contract_addr, &treasury, &fee);
         }
+        // #1107 — the full budget has left escrow for this token.
+        Self::sub_token_liability(env, &job.token, job.budget);
         JobCompleted {
             version: EVENT_VERSION,
             evaluator,
@@ -1878,6 +2000,8 @@ impl AgenticCommerceContract {
             let token_client = token::TokenClient::new(&env, &job.token);
             let contract_addr = env.current_contract_address();
             token_client.transfer(&contract_addr, &job.client, &net_budget);
+            // #1107 — release the refunded liability for this token.
+            Self::sub_token_liability(&env, &job.token, net_budget);
         }
 
         JobCancelled {
@@ -2589,6 +2713,8 @@ impl AgenticCommerceContract {
             let token_client = token::TokenClient::new(&env, &job.token);
             let contract_addr = env.current_contract_address();
             token_client.transfer(&contract_addr, &job.client, &net_budget);
+            // #1107 — release the refunded liability for this token.
+            Self::sub_token_liability(&env, &job.token, net_budget);
         }
 
         JobRefunded {
@@ -2656,6 +2782,8 @@ impl AgenticCommerceContract {
             let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
             token_client.transfer(&contract_addr, &treasury, &fee);
         }
+        // #1107 — the full budget has left escrow for this token.
+        Self::sub_token_liability(&env, &job.token, job.budget);
 
         JobExpired {
             version: EVENT_VERSION,
@@ -2741,6 +2869,8 @@ impl AgenticCommerceContract {
         let contract_addr = env.current_contract_address();
         token_client.balance(&contract_addr);
         token_client.transfer(&client_addr, &contract_addr, &budget);
+        // #1107 — record the escrow liability for this token.
+        Self::add_token_liability(&env, &token, budget);
 
         let next: u64 = env
             .storage()
@@ -2923,6 +3053,8 @@ impl AgenticCommerceContract {
             let treasury: Address = env.storage().instance().get(&DataKey::Treasury).unwrap();
             token_client.transfer(&contract_addr, &treasury, &fee);
         }
+        // #1107 — release the approved milestone's liability for this token.
+        Self::sub_token_liability(&env, &job.token, m.amount);
 
         MilestoneApproved {
             version: EVENT_VERSION,
@@ -2970,6 +3102,8 @@ impl AgenticCommerceContract {
             let token_client = token::TokenClient::new(&env, &job.token);
             let contract_addr = env.current_contract_address();
             token_client.transfer(&contract_addr, &job.client, &net_budget);
+            // #1107 — release the refunded liability for this token.
+            Self::sub_token_liability(&env, &job.token, net_budget);
         }
 
         MilestonesPartialCancelled {

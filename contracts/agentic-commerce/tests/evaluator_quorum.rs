@@ -327,3 +327,155 @@ fn creation_caps_and_gas_at_the_boundary() {
         )
         .is_err());
 }
+
+/// Cross-token escrow accounting: liabilities for independent tokens must be
+/// tracked separately across quorum and multi-evaluator escrow paths, and
+/// releasing or cancelling one token's escrow must never affect another.
+#[test]
+fn cross_token_escrow_accounting_is_independent_across_quorum_paths() {
+    let f = Fixture::new();
+    let client = f.client();
+    let admin = Address::generate(&f.env);
+    let second_token = f
+        .env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    client.add_token(&admin, &second_token, &0);
+    StellarAssetClient::new(&f.env, &second_token).mint(&f.buyer, &(4 * BUDGET));
+
+    let first_token_client = TokenClient::new(&f.env, &f.token);
+    let second_token_client = TokenClient::new(&f.env, &second_token);
+
+    // Weighted quorum job funded in the first token.
+    let evaluator_a = Address::generate(&f.env);
+    let evaluator_b = Address::generate(&f.env);
+    let weighted_id = client.create_job_multi_eval_weighted(
+        &f.buyer,
+        &f.provider,
+        &vec![&f.env, evaluator_a.clone(), evaluator_b.clone()],
+        &vec![&f.env, 2, 1],
+        &3,
+        &f.token,
+        &BUDGET,
+        &f.description,
+    );
+    // Multi-eval job funded in the second token.
+    let multi_id = client.create_job_multi_eval(
+        &f.buyer,
+        &f.provider,
+        &vec![&f.env, evaluator_a.clone(), evaluator_b.clone()],
+        &2,
+        &second_token,
+        &BUDGET,
+        &f.description,
+        &0,
+        &0,
+    );
+
+    // Each token's escrow is funded exactly once and independently.
+    assert_eq!(first_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(second_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(first_token_client.balance(&f.buyer), 3 * BUDGET);
+    assert_eq!(second_token_client.balance(&f.buyer), 3 * BUDGET);
+
+    // Partial quorum approval on the first-token job must not move funds.
+    f.submit(weighted_id);
+    assert_eq!(client.approve_job(&evaluator_a, &weighted_id), 2);
+    assert_eq!(first_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(second_token_client.balance(&f.contract), BUDGET);
+
+    // Completing the first-token job releases only the first token.
+    assert_eq!(client.approve_job(&evaluator_b, &weighted_id), 3);
+    assert_eq!(client.get_job(&weighted_id).unwrap().status, JobStatus::Completed);
+    assert_eq!(first_token_client.balance(&f.contract), 0);
+    assert_eq!(first_token_client.balance(&f.provider), BUDGET);
+    assert_eq!(second_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(second_token_client.balance(&f.provider), 0);
+
+    // Completing the second-token job releases only the second token.
+    f.submit(multi_id);
+    assert_eq!(client.approve_job(&evaluator_a, &multi_id), 1);
+    assert_eq!(second_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(client.approve_job(&evaluator_b, &multi_id), 2);
+    assert_eq!(client.get_job(&multi_id).unwrap().status, JobStatus::Completed);
+    assert_eq!(second_token_client.balance(&f.contract), 0);
+    assert_eq!(second_token_client.balance(&f.provider), BUDGET);
+    assert_eq!(first_token_client.balance(&f.provider), BUDGET);
+    assert_eq!(first_token_client.balance(&f.contract), 0);
+}
+
+/// Cancelling one token's escrow must leave another token's liability intact,
+/// and a failed creation must not alter any token's escrow balance.
+#[test]
+fn cross_token_cancellation_and_failed_creation_preserve_liabilities() {
+    let f = Fixture::new();
+    let client = f.client();
+    let admin = Address::generate(&f.env);
+    let second_token = f
+        .env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    client.add_token(&admin, &second_token, &0);
+    StellarAssetClient::new(&f.env, &second_token).mint(&f.buyer, &(4 * BUDGET));
+
+    let first_token_client = TokenClient::new(&f.env, &f.token);
+    let second_token_client = TokenClient::new(&f.env, &second_token);
+
+    let evaluator_a = Address::generate(&f.env);
+    let evaluator_b = Address::generate(&f.env);
+
+    let first_id = client.create_job_multi_eval_weighted(
+        &f.buyer,
+        &f.provider,
+        &vec![&f.env, evaluator_a.clone(), evaluator_b.clone()],
+        &vec![&f.env, 1, 1],
+        &2,
+        &f.token,
+        &BUDGET,
+        &f.description,
+    );
+    let second_id = client.create_job_multi_eval(
+        &f.buyer,
+        &f.provider,
+        &vec![&f.env, evaluator_a.clone(), evaluator_b.clone()],
+        &2,
+        &second_token,
+        &BUDGET,
+        &f.description,
+        &0,
+        &0,
+    );
+
+    // A failed creation in the first token must not disturb either escrow.
+    let duplicate = vec![&f.env, evaluator_a.clone(), evaluator_a.clone()];
+    assert_eq!(
+        client.try_create_job_multi_eval_weighted(
+            &f.buyer,
+            &f.provider,
+            &duplicate,
+            &vec![&f.env, 1, 1],
+            &2,
+            &f.token,
+            &BUDGET,
+            &f.description,
+        ),
+        Err(Ok(Error::DuplicateEvaluator.into()))
+    );
+    assert_eq!(first_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(second_token_client.balance(&f.contract), BUDGET);
+
+    // Cancelling the first-token job refunds only the first token.
+    client.cancel_job(&f.buyer, &first_id);
+    assert_eq!(first_token_client.balance(&f.contract), 0);
+    assert_eq!(first_token_client.balance(&f.buyer), 4 * BUDGET);
+    assert_eq!(second_token_client.balance(&f.contract), BUDGET);
+    assert_eq!(second_token_client.balance(&f.buyer), 3 * BUDGET);
+
+    // The second-token job remains completable and pays out correctly.
+    f.submit(second_id);
+    assert_eq!(client.approve_job(&evaluator_a, &second_id), 1);
+    assert_eq!(client.approve_job(&evaluator_b, &second_id), 2);
+    assert_eq!(second_token_client.balance(&f.contract), 0);
+    assert_eq!(second_token_client.balance(&f.provider), BUDGET);
+    assert_eq!(first_token_client.balance(&f.provider), 0);
+}
