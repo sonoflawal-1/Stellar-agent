@@ -396,6 +396,115 @@ visibility hint is set by the buyer at job creation and can only be changed by
 the buyer while the job is still open; it is never interpreted by the contract
 for authorization decisions.
 
+## Emergency Guardian (Pause-Only Role)
+
+The contract defines a dedicated **guardian** role whose only authority is to
+pause the protocol. It exists so that an emergency responder can halt state
+changes quickly without being granted any control over funds.
+
+### Authorization Rules
+
+- The guardian address is configured by the contract admin through an
+  admin-only setter (e.g. `set_guardian`). Setting the guardian requires admin
+  authorization; any other caller is rejected.
+- `pause` may be called by **either** the admin **or** the guardian. The
+  guardian cannot unpause.
+- `unpause` is restricted to the **admin only**. A guardian calling `unpause`
+  is rejected.
+- The guardian has **no asset authority**: it cannot complete, cancel, or
+  approve jobs, cannot open, top up, close, or force-close channels, cannot
+  rotate channel keys, cannot change fees, thresholds, caps, or any other
+  configuration, and cannot withdraw or transfer tokens. Attempts by the
+  guardian to call any of these entry points fail authorization exactly as
+  they would for any other non-privileged caller.
+- The guardian role is not transferable by the guardian itself; only the admin
+  can rotate or clear it.
+
+### Expected Behaviour
+
+- While paused, all state-mutating entry points (job creation, submission,
+  completion, cancellation, approval, channel operations, and configuration
+  setters) are rejected. Read-only views remain callable.
+- Pausing is idempotent: calling `pause` on an already-paused contract is a
+  no-op (or returns the existing paused state) and does not emit a duplicate
+  state change.
+- Pausing never moves funds and never alters escrow or channel accounting;
+  outstanding liabilities are preserved across pause/unpause.
+- Unpausing restores normal operation with the exact pre-pause state.
+
+## Evaluator Revision Requests
+
+Before a job reaches final evaluation, the evaluator may request a bounded
+number of revisions from the provider. This gives the provider a chance to
+correct a deliverable without forcing a cancellation and re-creation of the
+job.
+
+### Authorization Rules
+
+- Only the job's designated evaluator (or, for multi-evaluator jobs, an
+  address in the job's evaluator set) may open a revision request.
+- Only the job's provider may submit a revised deliverable in response.
+- The buyer cannot open or resolve a revision request; the evaluator cannot
+  submit the revised deliverable on the provider's behalf.
+- Revision requests are only valid while the job is in the submitted state
+  (i.e. after the provider has submitted a deliverable and before the job is
+  completed, cancelled, or approved to quorum).
+
+### State Transitions
+
+```
+Open ──submit──▶ Submitted ──request_revision──▶ RevisionRequested
+RevisionRequested ──submit_revision──▶ Submitted
+RevisionRequested ──(limit reached | deadline passed)──▶ Submitted (final)
+```
+
+- `request_revision` moves the job from `Submitted` to `RevisionRequested`,
+  records the request reason/URI, increments the job's revision counter, and
+  starts a response deadline.
+- `submit_revision` moves the job back to `Submitted` with the new
+  deliverable URI and clears the pending request.
+- The number of revision requests per job is **bounded** by a configured
+  maximum (e.g. `max_revisions`). Once the bound is reached, further
+  `request_revision` calls are rejected and the evaluator must proceed to
+  final evaluation (`approve_job` / `complete` / `cancel`).
+- A revision request that is not answered before its deadline expires is
+  treated as final: the job returns to `Submitted` with the last deliverable
+  and no further revision requests are accepted for that job.
+- Revision requests do not move funds. Escrow remains locked until the job is
+  completed, cancelled, or approved to quorum.
+
+## Dispute Evidence Submission Window
+
+When a job is disputed, both parties may submit evidence during an explicit,
+bounded window. After the window closes, no new evidence is accepted and the
+dispute can be resolved on the record as it stands.
+
+### Authorization Rules
+
+- Only the job's buyer, the job's provider, and the job's evaluator(s) may
+  submit evidence for that job's dispute. Any other caller is rejected.
+- Evidence submission is only accepted while the dispute is open **and** the
+  evidence window has not yet elapsed.
+- Only the admin (or the designated resolver) may resolve the dispute; parties
+  submitting evidence cannot resolve it themselves.
+
+### Deadline Semantics
+
+- Opening a dispute records an `evidence_deadline` equal to the current ledger
+  timestamp plus the configured evidence window duration.
+- Evidence submitted at a ledger timestamp **strictly before**
+  `evidence_deadline` is accepted.
+- Evidence submitted at or after `evidence_deadline` is rejected, including at
+  the exact boundary timestamp (`now == evidence_deadline`).
+- The window duration is configured by the admin through an admin-only setter
+  and must be non-zero. Changing the configuration only affects disputes opened
+  after the change; already-open disputes keep the deadline recorded at open
+  time.
+- Once the deadline has passed, the dispute may be resolved at any time; the
+  resolver is not required to wait for any additional period.
+- Evidence submissions and window expiry never move funds. Escrow remains
+  locked until the dispute is resolved.
+
 ## Layer Sequence Diagrams
 
 End-to-end sequence diagrams for each of the three protocol layers, showing how the Buyer, Seller, Soroban smart contracts, and x402 Facilitators interact.

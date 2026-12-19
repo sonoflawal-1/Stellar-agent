@@ -55,6 +55,20 @@ pub enum Error {
     ChannelNotRotatable = 26,
     /// #1102 — the new voucher signer key must differ from the current one.
     InvalidVoucherKey = 27,
+    /// #1096 — caller is not the contract guardian.
+    NotGuardian = 28,
+    /// #1097 — the job is not in a state that permits a revision request.
+    RevisionInvalidStatus = 29,
+    /// #1097 — the maximum number of revision requests for this job has been reached.
+    RevisionLimitReached = 30,
+    /// #1098 — caller is not a party to the dispute.
+    NotDisputeParty = 31,
+    /// #1098 — evidence reference exceeds the maximum allowed length.
+    EvidenceReferenceTooLong = 32,
+    /// #1098 — maximum number of evidence commitments for this job has been reached.
+    EvidenceLimitReached = 33,
+    /// #1099 — the evidence submission window for this dispute has closed.
+    EvidenceWindowClosed = 34,
 }
 
 /// Lifecycle states for a job escrow.
@@ -307,6 +321,14 @@ enum DataKey {
     TokenLiability(Address),
     /// #1102 — nonce checkpoint recorded at the last voucher signer rotation.
     ChannelNonceCheckpoint(u64),
+    /// #1096 — optional guardian address allowed to pause (but never unpause).
+    Guardian,
+    /// #1097 — revision request state for a job.
+    RevisionState(u64),
+    /// #1098 — committed dispute evidence entries for a job.
+    DisputeEvidence(u64),
+    /// #1099 — evidence submission deadline (ledger timestamp) for a dispute.
+    EvidenceDeadline(u64),
 }
 
 const DEFAULT_FEE_BPS: u32 = 100; // 1%
@@ -340,6 +362,14 @@ const DEFAULT_MAX_CHANNEL_LIFETIME: u64 = 30 * 24 * 60 * 60;
 const DEFAULT_MAX_CHANNEL_DEPOSIT: i128 = 1_000_000_000_000_000; // 1e15 atomic units
 /// #1105 — hard upper bound on the configurable channel lifetime (365 days).
 const HARD_MAX_CHANNEL_LIFETIME: u64 = 365 * 24 * 60 * 60;
+/// #1097 — maximum number of evaluator revision requests per job.
+const MAX_REVISION_REQUESTS: u32 = 3;
+/// #1098 — maximum length of an evidence reference string.
+const MAX_EVIDENCE_REFERENCE_LEN: u32 = 256;
+/// #1098 — maximum number of evidence commitments per dispute.
+const MAX_EVIDENCE_ENTRIES: u32 = 16;
+/// #1099 — default evidence submission window (7 days) opened with a dispute.
+const DEFAULT_EVIDENCE_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
 // --- Events ---
 
@@ -665,6 +695,92 @@ pub struct ChannelSignerRotated {
     pub channel_id: u64,
     pub new_voucher_key: soroban_sdk::BytesN<32>,
     pub nonce_checkpoint: u64,
+}
+
+/// #1096 — Emitted when the admin sets or clears the emergency guardian.
+#[contractevent]
+pub struct GuardianSet {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub admin: Address,
+    pub guardian: Address,
+}
+
+/// #1096 — Emitted when the guardian pauses the contract.
+#[contractevent]
+pub struct GuardianPaused {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub guardian: Address,
+    pub timestamp: u64,
+}
+
+/// #1097 — Emitted when the evaluator requests a revision of a submitted job.
+#[contractevent]
+pub struct RevisionRequested {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub evaluator: Address,
+    pub job_id: u64,
+    pub revision_count: u32,
+}
+
+/// #1097 — Emitted when the provider resubmits after a revision request.
+#[contractevent]
+pub struct RevisionResubmitted {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub provider: Address,
+    pub job_id: u64,
+    pub revision_count: u32,
+}
+
+/// #1098 — Emitted when a dispute party commits an evidence hash and reference.
+#[contractevent]
+pub struct EvidenceCommitted {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub actor: Address,
+    pub job_id: u64,
+    pub evidence_hash: soroban_sdk::BytesN<32>,
+    pub reference: String,
+    pub count: u32,
+}
+
+/// #1099 — Emitted when a dispute opens and its evidence deadline is set.
+#[contractevent]
+pub struct EvidenceDeadlineSet {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub client: Address,
+    pub job_id: u64,
+    pub deadline: u64,
+}
+
+/// #1097 — Revision request state for a job.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevisionState {
+    /// Number of revision requests issued so far.
+    pub count: u32,
+    /// True while the job is awaiting a provider resubmission.
+    pub pending: bool,
+}
+
+/// #1098 — A committed dispute evidence entry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceEntry {
+    pub submitter: Address,
+    pub evidence_hash: soroban_sdk::BytesN<32>,
+    pub reference: String,
+    pub committed_at: u64,
 }
 
 /// #1103 — Read-only settlement preview for a payment channel.
@@ -1061,6 +1177,50 @@ impl AgenticCommerceContract {
             timestamp: env.ledger().timestamp(),
         }
         .publish(&env);
+    }
+
+    /// #1096 — Admin-only: set (or clear) the pause-only emergency guardian.
+    ///
+    /// The guardian may only call `guardian_pause`. It has no authority to
+    /// unpause, move assets, or change any other contract state.
+    pub fn set_guardian(env: Env, caller: Address, guardian: Address) {
+        caller.require_auth();
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if caller != admin {
+            panic_with_error!(&env, Error::NotAdmin);
+        }
+        env.storage().instance().set(&DataKey::Guardian, &guardian);
+        GuardianSet {
+            version: EVENT_VERSION,
+            admin: caller,
+            guardian,
+        }
+        .publish(&env);
+    }
+
+    /// #1096 — Guardian-only: pause the contract.
+    ///
+    /// Sets only the `Paused` flag and emits a `GuardianPaused` event. The
+    /// guardian cannot unpause; `emergency_unpause` remains admin-only.
+    pub fn guardian_pause(env: Env, caller: Address) {
+        caller.require_auth();
+        let guardian: Option<Address> = env.storage().instance().get(&DataKey::Guardian);
+        let guardian = guardian.unwrap_or_else(|| panic_with_error!(&env, Error::NotGuardian));
+        if caller != guardian {
+            panic_with_error!(&env, Error::NotGuardian);
+        }
+        env.storage().instance().set(&DataKey::Paused, &true);
+        GuardianPaused {
+            version: EVENT_VERSION,
+            guardian: caller,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+    }
+
+    /// #1096 — Read-only: returns the configured guardian, if any.
+    pub fn get_guardian(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Guardian)
     }
 
     /// Admin-only: pause payment-channel operations without interrupting jobs.
@@ -3299,6 +3459,215 @@ impl AgenticCommerceContract {
     /// Read-only: fetch the milestone list for a job.
     pub fn get_milestones(env: Env, job_id: u64) -> Option<Vec<Milestone>> {
         env.storage().persistent().get(&DataKey::Milestones(job_id))
+    }
+
+    // -----------------------------------------------------------------------
+    // #1097 — Evaluator revision requests
+    // -----------------------------------------------------------------------
+
+    /// Evaluator-only: request a revision of a submitted job.
+    ///
+    /// Transitions the job from `Submitted` back to `Funded` (awaiting a
+    /// resubmission) and records the request. Bounded by
+    /// `MAX_REVISION_REQUESTS` per job.
+    pub fn request_revision(env: Env, caller: Address, job_id: u64) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+        let mut job: Job = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Job(job_id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::JobNotFound));
+        if caller != job.evaluator {
+            panic_with_error!(&env, Error::NotEvaluator);
+        }
+        if job.status != JobStatus::Submitted {
+            panic_with_error!(&env, Error::RevisionInvalidStatus);
+        }
+        let mut state: RevisionState = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RevisionState(job_id))
+            .unwrap_or(RevisionState {
+                count: 0,
+                pending: false,
+            });
+        if state.count >= MAX_REVISION_REQUESTS {
+            panic_with_error!(&env, Error::RevisionLimitReached);
+        }
+        state.count += 1;
+        state.pending = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::RevisionState(job_id), &state);
+        job.status = JobStatus::Funded;
+        job.updated_at = env.ledger().timestamp();
+        env.storage().persistent().set(&DataKey::Job(job_id), &job);
+        Self::transition_job_status_index(&env, job_id, JobStatus::Submitted, JobStatus::Funded);
+
+        RevisionRequested {
+            version: EVENT_VERSION,
+            evaluator: caller,
+            job_id,
+            revision_count: state.count,
+        }
+        .publish(&env);
+    }
+
+    /// Provider-only: resubmit a deliverable after a revision request.
+    ///
+    /// Clears the pending revision flag and moves the job back to `Submitted`
+    /// so the evaluator can evaluate it.
+    pub fn resubmit_deliverable(
+        env: Env,
+        caller: Address,
+        job_id: u64,
+        deliverable: String,
+        deliverable_hash: soroban_sdk::BytesN<32>,
+    ) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+        let mut job: Job = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Job(job_id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::JobNotFound));
+        if caller != job.provider {
+            panic_with_error!(&env, Error::NotProvider);
+        }
+        let mut state: RevisionState = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RevisionState(job_id))
+            .unwrap_or(RevisionState {
+                count: 0,
+                pending: false,
+            });
+        if !state.pending {
+            panic_with_error!(&env, Error::RevisionInvalidStatus);
+        }
+        if job.status != JobStatus::Funded {
+            panic_with_error!(&env, Error::RevisionInvalidStatus);
+        }
+        let is_blank = deliverable
+            .to_bytes()
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+        if is_blank {
+            panic!("deliverable cannot be empty");
+        }
+        if deliverable.len() > MAX_DELIVERABLE_LEN {
+            panic!("deliverable too long");
+        }
+        state.pending = false;
+        env.storage()
+            .persistent()
+            .set(&DataKey::RevisionState(job_id), &state);
+        job.deliverable = deliverable;
+        job.deliverable_hash = deliverable_hash;
+        job.status = JobStatus::Submitted;
+        job.updated_at = env.ledger().timestamp();
+        env.storage().persistent().set(&DataKey::Job(job_id), &job);
+        Self::transition_job_status_index(&env, job_id, JobStatus::Funded, JobStatus::Submitted);
+
+        RevisionResubmitted {
+            version: EVENT_VERSION,
+            provider: caller,
+            job_id,
+            revision_count: state.count,
+        }
+        .publish(&env);
+    }
+
+    /// Read-only: returns the revision state for a job, if any.
+    pub fn get_revision_state(env: Env, job_id: u64) -> Option<RevisionState> {
+        env.storage().persistent().get(&DataKey::RevisionState(job_id))
+    }
+
+    // -----------------------------------------------------------------------
+    // #1098 / #1099 — Dispute evidence commitments and submission window
+    // -----------------------------------------------------------------------
+
+    /// #1099 — Read-only: returns the evidence submission deadline for a job.
+    pub fn get_evidence_deadline(env: Env, job_id: u64) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EvidenceDeadline(job_id))
+            .unwrap_or(0)
+    }
+
+    /// #1098 — Commit an evidence hash and bounded reference during a dispute.
+    ///
+    /// Callable only by the job's client or provider while the job is in
+    /// `Disputed` status. Enforces the #1099 submission deadline: submissions
+    /// at or after the deadline are rejected.
+    pub fn commit_evidence(
+        env: Env,
+        caller: Address,
+        job_id: u64,
+        evidence_hash: soroban_sdk::BytesN<32>,
+        reference: String,
+    ) {
+        Self::require_not_paused(&env);
+        caller.require_auth();
+        let job: Job = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Job(job_id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::JobNotFound));
+        if caller != job.client && caller != job.provider {
+            panic_with_error!(&env, Error::NotDisputeParty);
+        }
+        if job.status != JobStatus::Disputed {
+            panic_with_error!(&env, Error::InvalidStatus);
+        }
+        let deadline: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EvidenceDeadline(job_id))
+            .unwrap_or(0);
+        if deadline != 0 && env.ledger().timestamp() >= deadline {
+            panic_with_error!(&env, Error::EvidenceWindowClosed);
+        }
+        if reference.len() > MAX_EVIDENCE_REFERENCE_LEN {
+            panic_with_error!(&env, Error::EvidenceReferenceTooLong);
+        }
+        let mut entries: Vec<EvidenceEntry> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeEvidence(job_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        if entries.len() >= MAX_EVIDENCE_ENTRIES {
+            panic_with_error!(&env, Error::EvidenceLimitReached);
+        }
+        entries.push_back(EvidenceEntry {
+            submitter: caller.clone(),
+            evidence_hash: evidence_hash.clone(),
+            reference: reference.clone(),
+            committed_at: env.ledger().timestamp(),
+        });
+        let count = entries.len();
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisputeEvidence(job_id), &entries);
+
+        EvidenceCommitted {
+            version: EVENT_VERSION,
+            actor: caller,
+            job_id,
+            evidence_hash,
+            reference,
+            count,
+        }
+        .publish(&env);
+    }
+
+    /// #1098 — Read-only: returns committed evidence entries for a job.
+    pub fn get_dispute_evidence(env: Env, job_id: u64) -> Vec<EvidenceEntry> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeEvidence(job_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 }
 
