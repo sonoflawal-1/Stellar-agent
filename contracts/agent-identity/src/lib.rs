@@ -49,7 +49,45 @@ pub enum Error {
     UriTooLong = 8,
     /// The supplied metadata URI is malformed (e.g. invalid UTF-8). (#782)
     InvalidUri = 9,
+    /// The supplied metadata schema version is not supported. (#1093)
+    UnsupportedSchemaVersion = 10,
+    /// No delayed owner-key recovery is pending for this agent. (#1092)
+    NoPendingRecovery = 11,
+    /// The delayed recovery delay has not yet elapsed. (#1092)
+    RecoveryDelayNotElapsed = 12,
+    /// The supplied recovery delay is invalid (zero or above the maximum). (#1092)
+    InvalidRecoveryDelay = 13,
+    /// The requested pause scope is not a known subsystem. (#1095)
+    UnknownPauseScope = 14,
 }
+
+/// Current agent metadata schema version. (#1093)
+pub const METADATA_SCHEMA_VERSION: u32 = 1;
+
+/// Minimum supported agent metadata schema version. (#1093)
+pub const MIN_METADATA_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum supported agent metadata schema version. (#1093)
+pub const MAX_METADATA_SCHEMA_VERSION: u32 = 1;
+
+/// Default delayed owner-key recovery delay in seconds (7 days). (#1092)
+pub const DEFAULT_RECOVERY_DELAY: u64 = 7 * 24 * 60 * 60;
+
+/// Maximum configurable delayed owner-key recovery delay in seconds (30 days). (#1092)
+pub const MAX_RECOVERY_DELAY: u64 = 30 * 24 * 60 * 60;
+
+/// Pause scope: agent registration. (#1095)
+pub const PAUSE_SCOPE_REGISTER: Symbol = Symbol::short("register");
+/// Pause scope: metadata URI updates. (#1095)
+pub const PAUSE_SCOPE_UPDATE_URI: Symbol = Symbol::short("update_uri");
+/// Pause scope: ownership transfers. (#1095)
+pub const PAUSE_SCOPE_TRANSFER: Symbol = Symbol::short("transfer");
+/// Pause scope: delegate management. (#1095)
+pub const PAUSE_SCOPE_DELEGATE: Symbol = Symbol::short("delegate");
+/// Pause scope: capability badges. (#1095)
+pub const PAUSE_SCOPE_BADGE: Symbol = Symbol::short("badge");
+/// Pause scope: delayed owner-key recovery. (#1095)
+pub const PAUSE_SCOPE_RECOVERY: Symbol = Symbol::short("recovery");
 
 /// A registered agent in the MARC agent-identity registry.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +96,22 @@ pub struct Agent {
     pub id: u64,
     pub owner: Address,
     pub uri: String,
+    /// Explicit metadata schema version for this agent record. (#1093)
+    pub schema_version: u32,
+}
+
+/// A pending delayed owner-key recovery request. (#1092)
+///
+/// Recovery is opt-in: the current owner initiates it by nominating a
+/// `new_owner`. The nomination only takes effect after `delay` seconds have
+/// elapsed, during which the current owner may cancel it. Finalization must be
+/// authorized by the nominated `new_owner`.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct PendingRecovery {
+    pub new_owner: Address,
+    pub initiated_at: u64,
+    pub delay: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +187,12 @@ enum DataKey {
     BadgeTags(u64),
     /// #935 — pending proposed owner for the two-step ownership transfer.
     PendingOwner(u64),
+    /// #1092 — pending delayed owner-key recovery for an agent.
+    PendingRecovery(u64),
+    /// #1092 — configured recovery delay (seconds).
+    RecoveryDelay,
+    /// #1095 — per-subsystem pause flag.
+    Paused(Symbol),
 }
 
 // --- Events ---
@@ -242,6 +302,55 @@ pub struct BadgeRevoked {
     pub tag: Symbol,
 }
 
+// --- #1092 Delayed owner-key recovery events ---
+
+/// Emitted when the current owner initiates a delayed owner-key recovery.
+#[contractevent]
+pub struct RecoveryInitiated {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub current_owner: Address,
+    pub new_owner: Address,
+    pub agent_id: u64,
+    pub initiated_at: u64,
+    pub delay: u64,
+}
+
+/// Emitted when the current owner cancels a pending delayed recovery.
+#[contractevent]
+pub struct RecoveryCancelled {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub current_owner: Address,
+    pub agent_id: u64,
+}
+
+/// Emitted when a delayed owner-key recovery is finalized after the delay.
+#[contractevent]
+pub struct RecoveryCompleted {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub old_owner: Address,
+    pub new_owner: Address,
+    pub agent_id: u64,
+}
+
+// --- #1095 Pause status events ---
+
+/// Emitted when a subsystem pause flag is changed.
+#[contractevent]
+pub struct PauseStatusChanged {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub admin: Address,
+    pub scope: Symbol,
+    pub paused: bool,
+}
+
 #[contract]
 pub struct AgentIdentityContract;
 
@@ -272,6 +381,25 @@ fn validate_uri(env: &Env, uri: &String) {
     if core::str::from_utf8(&buf[..n]).is_err() {
         panic_with_error!(env, Error::InvalidUri);
     }
+}
+
+/// Validate an agent metadata schema version. (#1093)
+///
+/// Rejects missing (zero) or unsupported versions with a clean contract error.
+fn validate_schema_version(env: &Env, schema_version: u32) {
+    if schema_version < MIN_METADATA_SCHEMA_VERSION || schema_version > MAX_METADATA_SCHEMA_VERSION {
+        panic_with_error!(env, Error::UnsupportedSchemaVersion);
+    }
+}
+
+/// Return whether the given scope is a known pausable subsystem. (#1095)
+fn is_known_pause_scope(scope: &Symbol) -> bool {
+    *scope == PAUSE_SCOPE_REGISTER
+        || *scope == PAUSE_SCOPE_UPDATE_URI
+        || *scope == PAUSE_SCOPE_TRANSFER
+        || *scope == PAUSE_SCOPE_DELEGATE
+        || *scope == PAUSE_SCOPE_BADGE
+        || *scope == PAUSE_SCOPE_RECOVERY
 }
 
 #[contractimpl]
@@ -331,6 +459,7 @@ impl AgentIdentityContract {
         owner.require_auth();
 
         validate_uri(&env, &uri);
+        validate_schema_version(&env, METADATA_SCHEMA_VERSION);
 
         if env
             .storage()
@@ -350,6 +479,7 @@ impl AgentIdentityContract {
             id: next,
             owner: owner.clone(),
             uri,
+            schema_version: METADATA_SCHEMA_VERSION,
         };
         env.storage().persistent().set(&DataKey::Agent(next), &agent);
         env.storage()
@@ -394,6 +524,7 @@ impl AgentIdentityContract {
         caller.require_auth();
 
         validate_uri(&env, &new_uri);
+        validate_schema_version(&env, METADATA_SCHEMA_VERSION);
 
         let mut agent: Agent = env
             .storage()
@@ -404,6 +535,7 @@ impl AgentIdentityContract {
             panic!("not agent owner");
         }
         agent.uri = new_uri;
+        agent.schema_version = METADATA_SCHEMA_VERSION;
         env.storage().persistent().set(&DataKey::Agent(id), &agent);
         env.storage()
             .persistent()
@@ -947,6 +1079,257 @@ impl AgentIdentityContract {
             .instance()
             .get(&DataKey::Version)
             .unwrap_or(0u32)
+    }
+
+    // -----------------------------------------------------------------------
+    // #1092 — Delayed owner-key recovery (opt-in)
+    // -----------------------------------------------------------------------
+
+    /// Configure the delayed recovery delay in seconds (admin-only).
+    ///
+    /// The delay must be non-zero and at most `MAX_RECOVERY_DELAY`.
+    pub fn set_recovery_delay(env: Env, admin: Address, delay: u64) {
+        admin.require_auth();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != current_admin {
+            panic!("not admin");
+        }
+        if delay == 0 || delay > MAX_RECOVERY_DELAY {
+            panic_with_error!(&env, Error::InvalidRecoveryDelay);
+        }
+        env.storage().instance().set(&DataKey::RecoveryDelay, &delay);
+    }
+
+    /// Return the configured recovery delay in seconds.
+    pub fn recovery_delay(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RecoveryDelay)
+            .unwrap_or(DEFAULT_RECOVERY_DELAY)
+    }
+
+    /// Initiate a delayed owner-key recovery (current owner only).
+    ///
+    /// The current owner nominates `new_owner`. The nomination becomes
+    /// finalizable only after the configured delay has elapsed. The current
+    /// owner may cancel at any time before finalization.
+    pub fn initiate_recovery(env: Env, caller: Address, id: u64, new_owner: Address) {
+        caller.require_auth();
+        let agent: Agent = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Agent(id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::AgentNotFound));
+        if agent.owner != caller {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::OwnerToId(new_owner.clone()))
+        {
+            panic_with_error!(&env, Error::AlreadyRegistered);
+        }
+        let delay = Self::recovery_delay(env.clone());
+        let initiated_at = env.ledger().timestamp();
+        let pending = PendingRecovery {
+            new_owner: new_owner.clone(),
+            initiated_at,
+            delay,
+        };
+        let key = DataKey::PendingRecovery(id);
+        env.storage().persistent().set(&key, &pending);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        RecoveryInitiated {
+            version: EVENT_VERSION,
+            current_owner: caller,
+            new_owner,
+            agent_id: id,
+            initiated_at,
+            delay,
+        }
+        .publish(&env);
+    }
+
+    /// Cancel a pending delayed recovery (current owner only).
+    pub fn cancel_recovery(env: Env, caller: Address, id: u64) {
+        caller.require_auth();
+        let agent: Agent = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Agent(id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::AgentNotFound));
+        if agent.owner != caller {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+        let key = DataKey::PendingRecovery(id);
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::NoPendingRecovery);
+        }
+        env.storage().persistent().remove(&key);
+
+        RecoveryCancelled {
+            version: EVENT_VERSION,
+            current_owner: caller,
+            agent_id: id,
+        }
+        .publish(&env);
+    }
+
+    /// Finalize a pending delayed recovery (nominated new owner only).
+    ///
+    /// Rejects early finalization, stale/cancelled recoveries, and callers
+    /// other than the nominated `new_owner`.
+    pub fn finalize_recovery(env: Env, caller: Address, id: u64) {
+        caller.require_auth();
+        let mut agent: Agent = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Agent(id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::AgentNotFound));
+        let key = DataKey::PendingRecovery(id);
+        let pending: PendingRecovery = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NoPendingRecovery));
+        if caller != pending.new_owner {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+        let now = env.ledger().timestamp();
+        let ready_at = pending.initiated_at.saturating_add(pending.delay);
+        if now < ready_at {
+            panic_with_error!(&env, Error::RecoveryDelayNotElapsed);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::OwnerToId(caller.clone()))
+        {
+            panic_with_error!(&env, Error::AlreadyRegistered);
+        }
+
+        env.storage().persistent().remove(&key);
+
+        let old_owner = agent.owner.clone();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::OwnerToId(old_owner.clone()));
+        env.storage()
+            .persistent()
+            .set(&DataKey::OwnerToId(caller.clone()), &id);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::OwnerToId(caller.clone()), LEDGER_THRESHOLD, LEDGER_BUMP);
+        agent.owner = caller.clone();
+        env.storage().persistent().set(&DataKey::Agent(id), &agent);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Agent(id), LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        // Invalidate all delegates granted by the previous owner.
+        let old_delegates: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DelegateIndex(id))
+            .unwrap_or_else(|| Vec::new(&env));
+        for delegate in old_delegates.iter() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Delegate(id, delegate));
+        }
+        env.storage().persistent().remove(&DataKey::DelegateIndex(id));
+
+        RecoveryCompleted {
+            version: EVENT_VERSION,
+            old_owner,
+            new_owner: caller,
+            agent_id: id,
+        }
+        .publish(&env);
+    }
+
+    /// Return the pending recovery record for an agent, if any. (#1092)
+    pub fn get_pending_recovery(env: Env, id: u64) -> Option<PendingRecovery> {
+        env.storage().persistent().get(&DataKey::PendingRecovery(id))
+    }
+
+    // -----------------------------------------------------------------------
+    // #1095 — Scoped pause status
+    // -----------------------------------------------------------------------
+
+    /// Set the pause flag for a subsystem scope (admin-only). (#1095)
+    pub fn set_paused(env: Env, admin: Address, scope: Symbol, paused: bool) {
+        admin.require_auth();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != current_admin {
+            panic!("not admin");
+        }
+        if !is_known_pause_scope(&scope) {
+            panic_with_error!(&env, Error::UnknownPauseScope);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Paused(scope.clone()), &paused);
+
+        PauseStatusChanged {
+            version: EVENT_VERSION,
+            admin,
+            scope,
+            paused,
+        }
+        .publish(&env);
+    }
+
+    /// Return whether the given subsystem scope is paused. (#1095)
+    ///
+    /// Read-only: no authorization is required. Unknown scopes are rejected
+    /// with `Error::UnknownPauseScope`.
+    pub fn is_paused(env: Env, scope: Symbol) -> bool {
+        if !is_known_pause_scope(&scope) {
+            panic_with_error!(&env, Error::UnknownPauseScope);
+        }
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused(scope))
+            .unwrap_or(false)
+    }
+
+    /// Return the pause status for every independently pausable subsystem.
+    /// (#1095)
+    ///
+    /// Read-only: no authorization is required. The returned vector contains
+    /// `(scope, paused)` pairs in a stable order.
+    pub fn pause_status(env: Env) -> Vec<(Symbol, bool)> {
+        let scopes = [
+            PAUSE_SCOPE_REGISTER,
+            PAUSE_SCOPE_UPDATE_URI,
+            PAUSE_SCOPE_TRANSFER,
+            PAUSE_SCOPE_DELEGATE,
+            PAUSE_SCOPE_BADGE,
+            PAUSE_SCOPE_RECOVERY,
+        ];
+        let mut out: Vec<(Symbol, bool)> = Vec::new(&env);
+        for scope in scopes.iter() {
+            let paused: bool = env
+                .storage()
+                .instance()
+                .get(&DataKey::Paused(scope.clone()))
+                .unwrap_or(false);
+            out.push_back((scope.clone(), paused));
+        }
+        out
     }
 }
 

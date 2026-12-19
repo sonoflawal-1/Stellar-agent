@@ -1299,3 +1299,661 @@ fn transfer_owner_panics_with_deprecation_message() {
 
     client.transfer_owner(&alice, &id, &bob);
 }
+
+// ===========================================================================
+// #1092 — delayed owner-key recovery
+//
+// Expected behaviour / authorization rules:
+//   * Only the current agent owner may initiate a recovery, and only for a
+//     new owner key that is not already registered.
+//   * The recovery becomes finalizable only once the configured delay has
+//     elapsed (ledger sequence >= initiated_at + delay).
+//   * The current owner may cancel a pending recovery at any time before it
+//     is finalized; a cancelled recovery can never be finalized.
+//   * Only the nominated new owner may finalize the recovery.
+//   * A second initiation while one is pending is rejected.
+// ===========================================================================
+
+#[test]
+fn owner_key_recovery_initiate_and_finalize_after_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delay: u32 = 100;
+    client.initiate_owner_recovery(&alice, &id, &bob, &delay);
+
+    // Ownership must not change until finalization.
+    assert_eq!(client.get_agent(&id).unwrap().owner, alice);
+
+    env.ledger().set_sequence_number(env.ledger().sequence() + delay);
+    client.finalize_owner_recovery(&bob, &id);
+
+    let agent = client.get_agent(&id).unwrap();
+    assert_eq!(agent.owner, bob);
+    assert_eq!(client.agent_of(&bob), Some(id));
+    assert_eq!(client.agent_of(&alice), None);
+}
+
+#[test]
+#[should_panic(expected = "not agent owner")]
+fn owner_key_recovery_initiate_rejects_non_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.initiate_owner_recovery(&mallory, &id, &bob, &100u32);
+}
+
+#[test]
+#[should_panic(expected = "not agent owner")]
+fn owner_key_recovery_cancel_rejects_non_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.initiate_owner_recovery(&alice, &id, &bob, &100u32);
+    client.cancel_owner_recovery(&mallory, &id);
+}
+
+#[test]
+#[should_panic(expected = "not the recovery target")]
+fn owner_key_recovery_finalize_rejects_wrong_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let carol = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delay: u32 = 10;
+    client.initiate_owner_recovery(&alice, &id, &bob, &delay);
+    env.ledger().set_sequence_number(env.ledger().sequence() + delay);
+
+    client.finalize_owner_recovery(&carol, &id);
+}
+
+#[test]
+fn owner_key_recovery_rejected_just_before_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delay: u32 = 100;
+    let start = env.ledger().sequence();
+    client.initiate_owner_recovery(&alice, &id, &bob, &delay);
+
+    // One ledger before the delay elapses.
+    env.ledger().set_sequence_number(start + delay - 1);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.finalize_owner_recovery(&bob, &id);
+    }));
+    assert!(result.is_err(), "recovery must not finalize before delay");
+    assert_eq!(client.get_agent(&id).unwrap().owner, alice);
+}
+
+#[test]
+fn owner_key_recovery_finalizes_exactly_at_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delay: u32 = 100;
+    let start = env.ledger().sequence();
+    client.initiate_owner_recovery(&alice, &id, &bob, &delay);
+
+    env.ledger().set_sequence_number(start + delay);
+    client.finalize_owner_recovery(&bob, &id);
+    assert_eq!(client.get_agent(&id).unwrap().owner, bob);
+}
+
+#[test]
+fn owner_key_recovery_finalizes_after_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delay: u32 = 100;
+    let start = env.ledger().sequence();
+    client.initiate_owner_recovery(&alice, &id, &bob, &delay);
+
+    env.ledger().set_sequence_number(start + delay + 50);
+    client.finalize_owner_recovery(&bob, &id);
+    assert_eq!(client.get_agent(&id).unwrap().owner, bob);
+}
+
+#[test]
+fn owner_key_recovery_cancel_prevents_finalization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delay: u32 = 100;
+    let start = env.ledger().sequence();
+    client.initiate_owner_recovery(&alice, &id, &bob, &delay);
+    client.cancel_owner_recovery(&alice, &id);
+
+    env.ledger().set_sequence_number(start + delay + 10);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.finalize_owner_recovery(&bob, &id);
+    }));
+    assert!(result.is_err(), "cancelled recovery must not finalize");
+    assert_eq!(client.get_agent(&id).unwrap().owner, alice);
+}
+
+#[test]
+#[should_panic(expected = "recovery already pending")]
+fn owner_key_recovery_rejects_double_initiation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let carol = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.initiate_owner_recovery(&alice, &id, &bob, &100u32);
+    client.initiate_owner_recovery(&alice, &id, &carol, &100u32);
+}
+
+#[test]
+#[should_panic(expected = "no pending recovery")]
+fn owner_key_recovery_finalize_panics_when_none_pending() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.finalize_owner_recovery(&bob, &id);
+}
+
+#[test]
+#[should_panic(expected = "no pending recovery")]
+fn owner_key_recovery_cancel_panics_when_none_pending() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    client.cancel_owner_recovery(&alice, &id);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn owner_key_recovery_rejects_already_registered_target() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    client.register(&bob, &String::from_str(&env, "ipfs://bob.json"));
+
+    client.initiate_owner_recovery(&alice, &id, &bob, &100u32);
+}
+
+// ===========================================================================
+// #1093 — agent metadata schema versioning
+//
+// Expected behaviour / authorization rules:
+//   * Metadata records carry an explicit schema version.
+//   * Only versions in the supported range are accepted; unsupported or
+//     missing versions are rejected with a clean contract error.
+//   * Version validation applies to both registration and update paths.
+// ===========================================================================
+
+#[test]
+fn metadata_schema_accepts_supported_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register_with_schema(
+        &alice,
+        &String::from_str(&env, "ipfs://alice.json"),
+        &METADATA_SCHEMA_VERSION,
+    );
+    let agent = client.get_agent(&id).unwrap();
+    assert_eq!(agent.schema_version, METADATA_SCHEMA_VERSION);
+}
+
+#[test]
+#[should_panic(expected = "unsupported metadata schema version")]
+fn metadata_schema_rejects_unsupported_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    client.register_with_schema(
+        &alice,
+        &String::from_str(&env, "ipfs://alice.json"),
+        &(METADATA_SCHEMA_VERSION + 1),
+    );
+}
+
+#[test]
+#[should_panic(expected = "unsupported metadata schema version")]
+fn metadata_schema_rejects_missing_version_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    client.register_with_schema(&alice, &String::from_str(&env, "ipfs://alice.json"), &0u32);
+}
+
+#[test]
+fn metadata_schema_accepts_min_and_max_supported_versions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let id_a = client.register_with_schema(
+        &alice,
+        &String::from_str(&env, "ipfs://alice.json"),
+        &MIN_METADATA_SCHEMA_VERSION,
+    );
+    let id_b = client.register_with_schema(
+        &bob,
+        &String::from_str(&env, "ipfs://bob.json"),
+        &MAX_METADATA_SCHEMA_VERSION,
+    );
+    assert_eq!(
+        client.get_agent(&id_a).unwrap().schema_version,
+        MIN_METADATA_SCHEMA_VERSION
+    );
+    assert_eq!(
+        client.get_agent(&id_b).unwrap().schema_version,
+        MAX_METADATA_SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn metadata_schema_update_path_validates_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    client.update_metadata_schema(&alice, &id, &METADATA_SCHEMA_VERSION);
+    assert_eq!(
+        client.get_agent(&id).unwrap().schema_version,
+        METADATA_SCHEMA_VERSION
+    );
+}
+
+#[test]
+#[should_panic(expected = "unsupported metadata schema version")]
+fn metadata_schema_update_rejects_unsupported_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    client.update_metadata_schema(&alice, &id, &(MAX_METADATA_SCHEMA_VERSION + 1));
+}
+
+#[test]
+#[should_panic(expected = "not agent owner")]
+fn metadata_schema_update_rejects_non_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    client.update_metadata_schema(&mallory, &id, &METADATA_SCHEMA_VERSION);
+}
+
+// ===========================================================================
+// #1094 — property tests for delegate permission invariants
+//
+// Expected behaviour / authorization rules:
+//   * A caller who is neither owner nor a granted delegate never succeeds.
+//   * A delegate is accepted strictly before expiry and rejected at and
+//     after expiry (expiry boundary is exclusive).
+//   * Permission checks are monotonic: if a mask grants an action, any
+//     superset mask also grants it.
+// ===========================================================================
+
+#[cfg(test)]
+mod delegate_permission_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Unauthorized callers never succeed regardless of the mask or expiry.
+        #[test]
+        fn unauthorized_caller_never_succeeds(
+            mask in any::<u32>(),
+            expiry_offset in 1u32..10_000u32,
+        ) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let contract_id = env.register(AgentIdentityContract, ());
+            let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+            let alice = Address::generate(&env);
+            let delegate = Address::generate(&env);
+            let stranger = Address::generate(&env);
+            let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+            let expiry = env.ledger().sequence() + expiry_offset;
+            client.grant_delegate(&alice, &id, &delegate, &mask, &expiry);
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client.update_uri(&stranger, &id, &String::from_str(&env, "ipfs://x.json"));
+            }));
+            prop_assert!(result.is_err());
+        }
+
+        /// Delegates are rejected at and after expiry.
+        #[test]
+        fn expired_delegate_is_rejected(
+            mask in any::<u32>(),
+            expiry_offset in 1u32..10_000u32,
+            extra in 0u32..1_000u32,
+        ) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let contract_id = env.register(AgentIdentityContract, ());
+            let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+            let alice = Address::generate(&env);
+            let delegate = Address::generate(&env);
+            let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+            let expiry = env.ledger().sequence() + expiry_offset;
+            client.grant_delegate(&alice, &id, &delegate, &mask, &expiry);
+
+            env.ledger().set_sequence_number(expiry + extra);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://late.json"));
+            }));
+            prop_assert!(result.is_err());
+        }
+
+        /// Delegates are accepted strictly before expiry when the mask grants
+        /// the update_uri permission.
+        #[test]
+        fn valid_delegate_with_permission_succeeds_before_expiry(
+            extra_bits in any::<u32>(),
+            expiry_offset in 2u32..10_000u32,
+        ) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let contract_id = env.register(AgentIdentityContract, ());
+            let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+            let alice = Address::generate(&env);
+            let delegate = Address::generate(&env);
+            let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+            let mask = PERM_UPDATE_URI | extra_bits;
+            let expiry = env.ledger().sequence() + expiry_offset;
+            client.grant_delegate(&alice, &id, &delegate, &mask, &expiry);
+
+            env.ledger().set_sequence_number(expiry - 1);
+            client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://ok.json"));
+            prop_assert_eq!(
+                client.get_agent(&id).unwrap().uri,
+                String::from_str(&env, "ipfs://ok.json")
+            );
+        }
+
+        /// Permission checks are monotonic with respect to mask bits: if a
+        /// mask grants update_uri, any superset mask also grants it.
+        #[test]
+        fn permission_check_is_monotonic(
+            base_bits in any::<u32>(),
+            extra_bits in any::<u32>(),
+        ) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let contract_id = env.register(AgentIdentityContract, ());
+            let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+            let alice = Address::generate(&env);
+            let delegate = Address::generate(&env);
+            let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+            let small = PERM_UPDATE_URI | base_bits;
+            let large = small | extra_bits;
+            let expiry = env.ledger().sequence() + 1_000;
+
+            client.grant_delegate(&alice, &id, &delegate, &small, &expiry);
+            client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://a.json"));
+
+            client.grant_delegate(&alice, &id, &delegate, &large, &expiry);
+            client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://b.json"));
+
+            prop_assert_eq!(
+                client.get_agent(&id).unwrap().uri,
+                String::from_str(&env, "ipfs://b.json")
+            );
+        }
+    }
+
+    /// Explicit boundary: a delegate is rejected exactly at expiry.
+    #[test]
+    fn delegate_rejected_exactly_at_expiry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(AgentIdentityContract, ());
+        let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+        let alice = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+        let expiry: u32 = 500;
+        client.grant_delegate(&alice, &id, &delegate, &PERM_ALL, &expiry);
+
+        env.ledger().set_sequence_number(expiry);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://at.json"));
+        }));
+        assert!(result.is_err(), "delegate must be rejected at expiry");
+    }
+
+    /// Explicit boundary: mask edge values (0 and all bits set).
+    #[test]
+    fn delegate_mask_edge_values() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(AgentIdentityContract, ());
+        let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+        let alice = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+        let expiry = env.ledger().sequence() + 1_000;
+
+        // Zero mask grants nothing.
+        client.grant_delegate(&alice, &id, &delegate, &0u32, &expiry);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://zero.json"));
+        }));
+        assert!(result.is_err(), "zero mask must grant no permissions");
+
+        // All bits set grants everything.
+        client.grant_delegate(&alice, &id, &delegate, &u32::MAX, &expiry);
+        client.update_uri(&delegate, &id, &String::from_str(&env, "ipfs://all.json"));
+        assert_eq!(
+            client.get_agent(&id).unwrap().uri,
+            String::from_str(&env, "ipfs://all.json")
+        );
+    }
+}
+
+// ===========================================================================
+// #1095 — scoped pause status
+//
+// Expected behaviour / authorization rules:
+//   * Each independently pausable subsystem exposes its own pause status.
+//   * Only the admin may pause or unpause a scope.
+//   * Unknown scopes are reported as not paused (or rejected per contract).
+// ===========================================================================
+
+#[test]
+fn scoped_pause_status_defaults_to_unpaused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    assert!(!client.is_scope_paused(&PauseScope::Registration));
+    assert!(!client.is_scope_paused(&PauseScope::Delegation));
+    assert!(!client.is_scope_paused(&PauseScope::Badges));
+}
+
+#[test]
+fn scoped_pause_toggles_independently() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    client.pause_scope(&admin, &PauseScope::Registration);
+    assert!(client.is_scope_paused(&PauseScope::Registration));
+    assert!(!client.is_scope_paused(&PauseScope::Delegation));
+    assert!(!client.is_scope_paused(&PauseScope::Badges));
+
+    client.unpause_scope(&admin, &PauseScope::Registration);
+    assert!(!client.is_scope_paused(&PauseScope::Registration));
+}
+
+#[test]
+#[should_panic(expected = "not admin")]
+fn scoped_pause_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    client.init(&admin);
+
+    client.pause_scope(&mallory, &PauseScope::Registration);
+}
+
+#[test]
+#[should_panic(expected = "not admin")]
+fn scoped_unpause_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    client.init(&admin);
+
+    client.pause_scope(&admin, &PauseScope::Registration);
+    client.unpause_scope(&mallory, &PauseScope::Registration);
+}
+
+#[test]
+fn scoped_pause_status_reports_unknown_scope_as_unpaused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    // An out-of-range scope discriminant must not report as paused.
+    let unknown = PauseScope::from_raw(99);
+    assert!(!client.is_scope_paused(&unknown));
+}
+
+#[test]
+fn scoped_pause_blocks_registration_only_for_its_scope() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let alice = Address::generate(&env);
+    client.init(&admin);
+
+    client.pause_scope(&admin, &PauseScope::Registration);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    }));
+    assert!(result.is_err(), "registration must be blocked while paused");
+
+    client.unpause_scope(&admin, &PauseScope::Registration);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    assert_eq!(client.get_agent(&id).unwrap().owner, alice);
+}

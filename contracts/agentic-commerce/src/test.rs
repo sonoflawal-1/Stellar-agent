@@ -5151,3 +5151,209 @@ fn settlement_preview_rejects_unknown_channel() {
 
     client.settlement_preview(&9999u64);
 }
+
+// ===========================================================================
+// #1095 — scoped pause status
+// ===========================================================================
+
+#[test]
+fn scoped_pause_status_reports_unpaused_by_default() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _treasury) = setup(&env);
+
+    for scope in [
+        PauseScope::Jobs,
+        PauseScope::Channels,
+        PauseScope::Milestones,
+        PauseScope::Disputes,
+    ] {
+        assert!(!client.is_scope_paused(&scope));
+    }
+}
+
+#[test]
+fn scoped_pause_status_reports_paused_for_each_scope_independently() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    assert!(client.is_scope_paused(&PauseScope::Jobs));
+    assert!(!client.is_scope_paused(&PauseScope::Channels));
+    assert!(!client.is_scope_paused(&PauseScope::Milestones));
+    assert!(!client.is_scope_paused(&PauseScope::Disputes));
+
+    client.pause_scope(&admin, &PauseScope::Channels);
+    assert!(client.is_scope_paused(&PauseScope::Jobs));
+    assert!(client.is_scope_paused(&PauseScope::Channels));
+    assert!(!client.is_scope_paused(&PauseScope::Milestones));
+    assert!(!client.is_scope_paused(&PauseScope::Disputes));
+
+    client.pause_scope(&admin, &PauseScope::Milestones);
+    assert!(client.is_scope_paused(&PauseScope::Milestones));
+    assert!(!client.is_scope_paused(&PauseScope::Disputes));
+
+    client.pause_scope(&admin, &PauseScope::Disputes);
+    assert!(client.is_scope_paused(&PauseScope::Disputes));
+}
+
+#[test]
+fn scoped_pause_status_unpause_transitions_each_scope() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    for scope in [
+        PauseScope::Jobs,
+        PauseScope::Channels,
+        PauseScope::Milestones,
+        PauseScope::Disputes,
+    ] {
+        client.pause_scope(&admin, &scope);
+        assert!(client.is_scope_paused(&scope));
+
+        client.unpause_scope(&admin, &scope);
+        assert!(!client.is_scope_paused(&scope));
+    }
+}
+
+#[test]
+fn scoped_pause_status_unpausing_one_scope_leaves_others_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    client.pause_scope(&admin, &PauseScope::Channels);
+
+    client.unpause_scope(&admin, &PauseScope::Jobs);
+    assert!(!client.is_scope_paused(&PauseScope::Jobs));
+    assert!(client.is_scope_paused(&PauseScope::Channels));
+}
+
+#[test]
+fn scoped_pause_status_is_idempotent_on_repeated_pause_and_unpause() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    assert!(client.is_scope_paused(&PauseScope::Jobs));
+
+    client.unpause_scope(&admin, &PauseScope::Jobs);
+    client.unpause_scope(&admin, &PauseScope::Jobs);
+    assert!(!client.is_scope_paused(&PauseScope::Jobs));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn scoped_pause_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _treasury) = setup(&env);
+    let mallory = Address::generate(&env);
+
+    client.pause_scope(&mallory, &PauseScope::Jobs);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn scoped_unpause_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let mallory = Address::generate(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    client.unpause_scope(&mallory, &PauseScope::Jobs);
+}
+
+#[test]
+#[should_panic(expected = "not initialized")]
+fn scoped_pause_rejects_uninitialized_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgenticCommerceContract, ());
+    let client = AgenticCommerceContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+}
+
+#[test]
+fn scoped_pause_status_unknown_scope_is_not_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+
+    // An unknown scope must never report paused, even when other scopes are.
+    let unknown = PauseScope::Unknown;
+    assert!(!client.is_scope_paused(&unknown));
+}
+
+#[test]
+#[should_panic(expected = "unknown pause scope")]
+fn scoped_pause_rejects_unknown_scope() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Unknown);
+}
+
+#[test]
+fn scoped_pause_status_global_pause_reports_all_scopes_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.emergency_pause(&admin);
+
+    for scope in [
+        PauseScope::Jobs,
+        PauseScope::Channels,
+        PauseScope::Milestones,
+        PauseScope::Disputes,
+    ] {
+        assert!(client.is_scope_paused(&scope));
+    }
+}
+
+#[test]
+fn scoped_pause_status_blocks_only_paused_scope() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
+    stellar_token.mint(&buyer, &1_000_000);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+
+    let res = client.try_create_job(
+        &buyer,
+        &seller,
+        &buyer,
+        &token_addr,
+        &100_000i128,
+        &String::from_str(&env, "blocked job"),
+        &0u64,
+        &0u32,
+    );
+    assert_eq!(res, Err(Ok(Error::ContractPaused)));
+
+    // Channels are unaffected by a Jobs-scoped pause.
+    let res = client.try_open_channel(
+        &buyer,
+        &seller,
+        &token_addr,
+        &1_000i128,
+        &BytesN::from_array(&env, &[0; 32]),
+    );
+    assert!(res.is_ok());
+}
