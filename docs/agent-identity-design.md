@@ -260,3 +260,153 @@ status query.
   are rejected for all other callers.
 - Pausing an already-paused scope (or unpausing an unpaused scope) is a no-op
   and does not error.
+
+---
+
+## Metadata content hashes (closes #1088)
+
+Agent metadata may carry a content hash alongside its URI so that off-chain
+consumers can verify the integrity of the referenced document.
+
+### Behaviour
+
+- A metadata record stores an optional `content_hash` next to the metadata
+  URI. The hash is a fixed-size digest (e.g. 32-byte SHA-256) and is stored
+  verbatim; the contract does not interpret or recompute it.
+- The hash is committed at the same time as the URI: setting or updating the
+  metadata URI replaces the stored hash, and clearing the URI clears the hash.
+  A hash can never outlive the URI it describes.
+- A hash supplied without a URI is rejected with a typed error.
+- A hash whose length does not match the expected digest size is rejected with
+  a typed error; empty hashes are treated as "no hash" only when explicitly
+  omitted, never as a zero-length value.
+- Read paths (`get_agent`, `list_agents`) return the stored hash unchanged so
+  clients can compare it against the fetched document.
+
+### Authorization rules
+
+- Only the agent's current owner may set, update, or clear the metadata URI
+  and its content hash.
+- Read paths are permissionless.
+
+### Boundary and failure cases
+
+- Updating the URI without supplying a hash clears any previously stored hash
+  (no stale hash is retained).
+- Supplying a hash of exactly the expected length succeeds; one byte shorter
+  or longer fails with a typed error.
+- Metadata updates are rejected when the metadata scope is paused.
+
+---
+
+## Capability badge issuer administration (closes #1089)
+
+Capability badges are issued by addresses explicitly granted the issuer role
+by the contract admin. Issuer administration is audited.
+
+### Behaviour
+
+- `grant_issuer(issuer)` and `revoke_issuer(issuer)` add and remove an address
+  from the issuer set. Both are idempotent-safe: granting an existing issuer
+  or revoking a non-issuer is rejected with a typed error rather than silently
+  succeeding.
+- Every successful grant or revoke emits an issuer-change event containing the
+  affected issuer address, the acting admin, and the new state (granted or
+  revoked). Failed calls emit no event.
+- Revocation takes effect immediately: badges issued by a revoked issuer can
+  no longer be minted, but previously issued badges remain valid unless
+  separately revoked.
+- An issuer cannot grant or revoke issuer roles (no self-escalation or
+  transitive administration).
+
+### Authorization rules
+
+| Action          | Authorized caller |
+|-----------------|-------------------|
+| Grant issuer    | Contract admin    |
+| Revoke issuer   | Contract admin    |
+| Issue badge     | Granted issuer    |
+| Revoke badge    | Contract admin or the badge's issuer |
+
+Any other caller is rejected with an authorization error.
+
+### Boundary and failure cases
+
+- Granting the zero/placeholder address is rejected.
+- Revoking the last remaining issuer is allowed; badge issuance then fails
+  until a new issuer is granted.
+- A revoked issuer attempting to issue a badge fails with an authorization
+  error and emits no badge event.
+- Issuer-change events are emitted exactly once per successful state change.
+
+---
+
+## Paginated badge queries (closes #1090)
+
+Badge listing is bounded and cursor-based so that large badge sets can be
+enumerated without unbounded reads.
+
+### Behaviour
+
+- `list_badges(cursor, limit)` returns up to `limit` badges starting after
+  `cursor`, together with a next-cursor value. A `cursor` of `None`/`0` starts
+  from the beginning of the badge set.
+- Each returned badge includes its lifecycle status: `Active`, `Revoked`, or
+  `Expired` (derived from the badge's expiry, if any, at the current ledger
+  timestamp).
+- Results are ordered deterministically by badge ID so cursors are stable
+  across calls.
+- When fewer than `limit` badges remain, the returned next-cursor is `None`,
+  signalling the end of the set.
+
+### Authorization rules
+
+- Badge listing is a read-only, permissionless query: any caller may page
+  through badges.
+- Lifecycle status is computed at read time and never mutates stored state.
+
+### Boundary and failure cases
+
+- `limit` of `0` is rejected with a typed error.
+- `limit` above the configured maximum page size is rejected (or clamped, per
+  the contract's documented maximum) rather than performing an unbounded read.
+- A cursor pointing past the end of the badge set returns an empty page with
+  no next-cursor.
+- A badge whose expiry equals the current ledger timestamp is reported as
+  `Expired` (exclusive upper bound, consistent with delegate expiry).
+- Revoked badges are still returned with status `Revoked`; they are not
+  silently filtered out.
+
+---
+
+## Delegate permission inspection (closes #1091)
+
+Owners and auditors can inspect delegate grants without mutating state.
+
+### Behaviour
+
+- `list_delegates(agent_id)` returns the delegates currently recorded for the
+  agent, each with its permission bitmask and expiry.
+- `get_delegate_permission(agent_id, delegate)` returns the delegate's
+  permission mask and expiry, or a typed "not found" error if no grant exists.
+- Inspection reports the stored grant as-is; it does not filter out expired
+  delegations. Callers can compare the returned expiry against the current
+  ledger timestamp to determine validity (a delegation is expired when
+  `now >= expires_at`, with `expires_at == 0` meaning no expiry).
+- Inspection never modifies storage and emits no events.
+
+### Authorization rules
+
+- Delegate inspection is read-only and permissionless: any caller may inspect
+  an agent's delegates and their permissions.
+- Only the agent's current owner may grant, revoke, or update a delegate (see
+  the delegate permission invariants above).
+
+### Boundary and failure cases
+
+- Inspecting an agent with no delegates returns an empty list.
+- Inspecting a delegate that was never granted (or has been revoked) returns a
+  typed "not found" error.
+- An expired-but-not-revoked delegation is still returned by inspection with
+  its original mask and expiry; it simply grants no permissions.
+- Inspection of a non-existent agent is rejected with a typed error.

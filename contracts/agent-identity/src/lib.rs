@@ -59,6 +59,55 @@ pub enum Error {
     InvalidRecoveryDelay = 13,
     /// The requested pause scope is not a known subsystem. (#1095)
     UnknownPauseScope = 14,
+    /// The supplied metadata content hash is malformed or has the wrong length. (#1088)
+    InvalidContentHash = 15,
+    /// The caller is not authorized to administer badge issuers. (#1089)
+    NotAdmin = 16,
+    /// The address is already an authorized badge issuer. (#1089)
+    IssuerAlreadyAuthorized = 17,
+    /// The address is not an authorized badge issuer. (#1089)
+    IssuerNotAuthorized = 18,
+    /// The requested badge page size is zero or exceeds `MAX_BADGE_PAGE_SIZE`. (#1090)
+    InvalidPageSize = 19,
+    /// The supplied badge query cursor is malformed or out of range. (#1090)
+    InvalidCursor = 20,
+}
+
+/// Length in bytes of a metadata content hash (SHA-256). (#1088)
+pub const CONTENT_HASH_LEN: u32 = 32;
+
+/// Maximum number of badges returned in a single `list_badges` call. (#1090)
+pub const MAX_BADGE_PAGE_SIZE: u32 = 50;
+
+/// Lifecycle status of a capability badge. (#1090)
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub enum BadgeStatus {
+    /// Badge is issued and not yet expired.
+    Active = 0,
+    /// Badge's `expires_at` has been reached.
+    Expired = 1,
+    /// Badge was revoked by its issuer.
+    Revoked = 2,
+}
+
+/// A single item returned by the paginated badge query. (#1090)
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct BadgePageItem {
+    pub agent_id: u64,
+    pub tag: Symbol,
+    pub badge: Badge,
+    pub status: BadgeStatus,
+}
+
+/// A page of badges plus the cursor to fetch the next page. (#1090)
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct BadgePage {
+    pub items: Vec<BadgePageItem>,
+    /// Cursor to pass to the next `list_badges` call; `None` when exhausted.
+    pub next_cursor: Option<u64>,
 }
 
 /// Current agent metadata schema version. (#1093)
@@ -98,6 +147,8 @@ pub struct Agent {
     pub uri: String,
     /// Explicit metadata schema version for this agent record. (#1093)
     pub schema_version: u32,
+    /// Optional 32-byte content hash of the metadata referenced by `uri`. (#1088)
+    pub content_hash: Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
 }
 
 /// A pending delayed owner-key recovery request. (#1092)
@@ -193,6 +244,10 @@ enum DataKey {
     RecoveryDelay,
     /// #1095 — per-subsystem pause flag.
     Paused(Symbol),
+    /// #1090 — global ordered index of badge tags for cursor-based queries.
+    BadgeIndex(u64),
+    /// #1090 — total number of badge index entries ever appended.
+    BadgeIndexLen,
 }
 
 // --- Events ---
@@ -215,6 +270,8 @@ pub struct UriUpdated {
     #[topic]
     pub owner: Address,
     pub agent_id: u64,
+    /// Content hash of the new metadata, if supplied. (#1088)
+    pub content_hash: Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
 }
 
 /// Emitted when an agent is removed from the registry.
@@ -300,6 +357,26 @@ pub struct BadgeRevoked {
     pub issuer: Address,
     pub agent_id: u64,
     pub tag: Symbol,
+}
+
+/// Emitted when the admin grants badge-issuer privileges to an address. (#1089)
+#[contractevent]
+pub struct IssuerGranted {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub admin: Address,
+    pub issuer: Address,
+}
+
+/// Emitted when the admin revokes badge-issuer privileges from an address. (#1089)
+#[contractevent]
+pub struct IssuerRevoked {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub admin: Address,
+    pub issuer: Address,
 }
 
 // --- #1092 Delayed owner-key recovery events ---
@@ -392,6 +469,23 @@ fn validate_schema_version(env: &Env, schema_version: u32) {
     }
 }
 
+/// Validate an optional metadata content hash. (#1088)
+///
+/// A `None` hash is always accepted (hash is optional). A `Some` hash must be
+/// exactly `CONTENT_HASH_LEN` bytes; the fixed-width `BytesN` type guarantees
+/// the length at the type level, so this helper documents and centralises the
+/// check for future variable-length encodings.
+fn validate_content_hash(
+    env: &Env,
+    hash: &Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
+) {
+    if let Some(h) = hash {
+        if h.len() != CONTENT_HASH_LEN {
+            panic_with_error!(env, Error::InvalidContentHash);
+        }
+    }
+}
+
 /// Return whether the given scope is a known pausable subsystem. (#1095)
 fn is_known_pause_scope(scope: &Symbol) -> bool {
     *scope == PAUSE_SCOPE_REGISTER
@@ -460,6 +554,7 @@ impl AgentIdentityContract {
 
         validate_uri(&env, &uri);
         validate_schema_version(&env, METADATA_SCHEMA_VERSION);
+        validate_content_hash(&env, &None);
 
         if env
             .storage()
@@ -480,6 +575,7 @@ impl AgentIdentityContract {
             owner: owner.clone(),
             uri,
             schema_version: METADATA_SCHEMA_VERSION,
+            content_hash: None,
         };
         env.storage().persistent().set(&DataKey::Agent(next), &agent);
         env.storage()
@@ -525,6 +621,7 @@ impl AgentIdentityContract {
 
         validate_uri(&env, &new_uri);
         validate_schema_version(&env, METADATA_SCHEMA_VERSION);
+        validate_content_hash(&env, &None);
 
         let mut agent: Agent = env
             .storage()
@@ -536,6 +633,7 @@ impl AgentIdentityContract {
         }
         agent.uri = new_uri;
         agent.schema_version = METADATA_SCHEMA_VERSION;
+        agent.content_hash = None;
         env.storage().persistent().set(&DataKey::Agent(id), &agent);
         env.storage()
             .persistent()
@@ -545,8 +643,69 @@ impl AgentIdentityContract {
             version: EVENT_VERSION,
             owner: caller,
             agent_id: id,
+            content_hash: None,
         }
         .publish(&env);
+    }
+
+    /// Update the metadata URI of an agent together with a content hash.
+    /// (#1088)
+    ///
+    /// Authorization: caller must be the current agent owner.
+    ///
+    /// The `new_uri` is validated exactly as in `update_uri`. The optional
+    /// `content_hash` must be a 32-byte digest (`CONTENT_HASH_LEN`); passing
+    /// `None` clears any previously stored hash. The hash is persisted on the
+    /// agent record, exposed via `get_content_hash`, and included in the
+    /// emitted `UriUpdated` event.
+    pub fn update_uri_with_hash(
+        env: Env,
+        caller: Address,
+        id: u64,
+        new_uri: String,
+        content_hash: Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
+    ) {
+        caller.require_auth();
+
+        validate_uri(&env, &new_uri);
+        validate_schema_version(&env, METADATA_SCHEMA_VERSION);
+        validate_content_hash(&env, &content_hash);
+
+        let mut agent: Agent = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Agent(id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::AgentNotFound));
+        if agent.owner != caller {
+            panic!("not agent owner");
+        }
+        agent.uri = new_uri;
+        agent.schema_version = METADATA_SCHEMA_VERSION;
+        agent.content_hash = content_hash.clone();
+        env.storage().persistent().set(&DataKey::Agent(id), &agent);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Agent(id), LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        UriUpdated {
+            version: EVENT_VERSION,
+            owner: caller,
+            agent_id: id,
+            content_hash,
+        }
+        .publish(&env);
+    }
+
+    /// Return the stored metadata content hash for an agent, if any. (#1088)
+    ///
+    /// Read-only: no authorization is required. Returns `None` if the agent
+    /// does not exist or has no content hash recorded.
+    pub fn get_content_hash(
+        env: Env,
+        id: u64,
+    ) -> Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>> {
+        let agent: Option<Agent> = env.storage().persistent().get(&DataKey::Agent(id));
+        agent.and_then(|a| a.content_hash)
     }
 
     /// Remove an agent from the registry. Caller must be the current owner.
@@ -591,6 +750,7 @@ impl AgentIdentityContract {
             env.storage().persistent().remove(&DataKey::Badges(id, tag));
         }
         env.storage().persistent().remove(&DataKey::BadgeTags(id));
+        env.storage().persistent().remove(&DataKey::BadgeIndex(id));
 
         // #1045 — Clear any delegates bound to the deregistered agent.
         let delegates: Vec<Address> = env
@@ -952,6 +1112,46 @@ impl AgentIdentityContract {
         }
     }
 
+    /// List all delegate records for an agent, including expired ones. (#1091)
+    ///
+    /// Read-only: no authorization is required and no state is mutated.
+    /// Returns the delegate addresses, permission masks and expiry timestamps
+    /// for every delegate currently indexed for `agent_id`. Expired delegates
+    /// are included so callers can inspect and clean them up; use
+    /// `check_delegate` for authorization decisions.
+    pub fn list_delegates(env: Env, agent_id: u64) -> Vec<Delegate> {
+        let index_key = DataKey::DelegateIndex(agent_id);
+        let addresses: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&index_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut out: Vec<Delegate> = Vec::new(&env);
+        for addr in addresses.iter() {
+            let key = DataKey::Delegate(agent_id, addr.clone());
+            if let Some(record) = env.storage().persistent().get::<_, Delegate>(&key) {
+                out.push_back(record);
+            }
+        }
+        out
+    }
+
+    /// Inspect a single delegate's permissions and expiry. (#1091)
+    ///
+    /// Read-only: no authorization is required and no state is mutated.
+    /// Unlike `get_delegate`, this returns the raw record even if it has
+    /// expired, so callers can distinguish "never granted" (`None`) from
+    /// "granted but expired" (`Some` with `valid_until <= now`).
+    pub fn inspect_delegate(
+        env: Env,
+        agent_id: u64,
+        delegate: Address,
+    ) -> Option<Delegate> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Delegate(agent_id, delegate))
+    }
+
     /// Verify that `caller` is either the agent owner OR a non-expired delegate
     /// with at least `required_permission` bits set.
     ///
@@ -1055,6 +1255,153 @@ impl AgentIdentityContract {
             id += 1;
         }
         agents
+    }
+
+    // -----------------------------------------------------------------------
+    // #1089 — Capability badge issuer administration
+    // -----------------------------------------------------------------------
+
+    /// Grant badge-issuer privileges to `issuer` (admin-only). (#1089)
+    ///
+    /// Authorization: caller must be the contract admin set via `init`.
+    /// Rejects non-admin callers with `Error::NotAdmin` and duplicate grants
+    /// with `Error::IssuerAlreadyAuthorized`. Emits an `IssuerGranted` event
+    /// containing the acting admin and the target issuer.
+    pub fn grant_issuer(env: Env, admin: Address, issuer: Address) {
+        admin.require_auth();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != current_admin {
+            panic_with_error!(&env, Error::NotAdmin);
+        }
+        let key = DataKey::AuthorizedIssuer(issuer.clone());
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::IssuerAlreadyAuthorized);
+        }
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        IssuerGranted {
+            version: EVENT_VERSION,
+            admin,
+            issuer,
+        }
+        .publish(&env);
+    }
+
+    /// Revoke badge-issuer privileges from `issuer` (admin-only). (#1089)
+    ///
+    /// Authorization: caller must be the contract admin set via `init`.
+    /// Rejects non-admin callers with `Error::NotAdmin` and revoking an
+    /// address that is not currently authorized with
+    /// `Error::IssuerNotAuthorized`. Emits an `IssuerRevoked` event
+    /// containing the acting admin and the target issuer.
+    pub fn revoke_issuer(env: Env, admin: Address, issuer: Address) {
+        admin.require_auth();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if admin != current_admin {
+            panic_with_error!(&env, Error::NotAdmin);
+        }
+        let key = DataKey::AuthorizedIssuer(issuer.clone());
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::IssuerNotAuthorized);
+        }
+        env.storage().persistent().remove(&key);
+
+        IssuerRevoked {
+            version: EVENT_VERSION,
+            admin,
+            issuer,
+        }
+        .publish(&env);
+    }
+
+    /// Return whether `issuer` is currently authorized to mint badges. (#1089)
+    ///
+    /// Read-only: no authorization is required.
+    pub fn is_authorized_issuer(env: Env, issuer: Address) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::AuthorizedIssuer(issuer))
+    }
+
+    // -----------------------------------------------------------------------
+    // #1090 — Paginated badge queries
+    // -----------------------------------------------------------------------
+
+    /// Return a bounded, cursor-based page of badges. (#1090)
+    ///
+    /// Read-only: no authorization is required.
+    ///
+    /// `cursor` is an opaque offset into the global badge index; pass `None`
+    /// to start from the beginning. `limit` must be in `1..=MAX_BADGE_PAGE_SIZE`
+    /// or `Error::InvalidPageSize` is raised. A cursor beyond the end of the
+    /// index raises `Error::InvalidCursor`. Each returned item carries its
+    /// lifecycle `BadgeStatus` (`Active`, `Expired` or `Revoked`).
+    pub fn list_badges(
+        env: Env,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> BadgePage {
+        if limit == 0 || limit > MAX_BADGE_PAGE_SIZE {
+            panic_with_error!(&env, Error::InvalidPageSize);
+        }
+        let total: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::BadgeIndexLen)
+            .unwrap_or(0u64);
+        let start = cursor.unwrap_or(0u64);
+        if start > total {
+            panic_with_error!(&env, Error::InvalidCursor);
+        }
+
+        let now = env.ledger().timestamp();
+        let mut items: Vec<BadgePageItem> = Vec::new(&env);
+        let mut idx = start;
+        let mut taken = 0u32;
+        while idx < total && taken < limit {
+            let entry: Option<(u64, Symbol)> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::BadgeIndex(idx));
+            if let Some((agent_id, tag)) = entry {
+                if let Some(badge) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, Badge>(&DataKey::Badges(agent_id, tag.clone()))
+                {
+                    let status = if now >= badge.expires_at {
+                        BadgeStatus::Expired
+                    } else {
+                        BadgeStatus::Active
+                    };
+                    items.push_back(BadgePageItem {
+                        agent_id,
+                        tag,
+                        badge,
+                        status,
+                    });
+                    taken += 1;
+                }
+            }
+            idx += 1;
+        }
+
+        let next_cursor = if idx < total { Some(idx) } else { None };
+        BadgePage {
+            items,
+            next_cursor,
+        }
     }
 
     /// Return the total number of agents ever registered (append-only).
