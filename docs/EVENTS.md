@@ -121,6 +121,42 @@ topic header above. Every event data object rejects undeclared fields.
       },
       "additionalProperties": false
     },
+    "GuardianPaused": {
+      "type": "object",
+      "required": ["timestamp"],
+      "properties": {"timestamp": {"$ref": "#/$defs/U64"}},
+      "additionalProperties": false
+    },
+    "RevisionRequested": {
+      "type": "object",
+      "required": ["job_id", "revision_count", "reason_hash"],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/U64"},
+        "revision_count": {"$ref": "#/$defs/U32"},
+        "reason_hash": {"$ref": "#/$defs/Hash32"}
+      },
+      "additionalProperties": false
+    },
+    "RevisionSubmitted": {
+      "type": "object",
+      "required": ["job_id", "revision_count", "deliverable_hash"],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/U64"},
+        "revision_count": {"$ref": "#/$defs/U32"},
+        "deliverable_hash": {"$ref": "#/$defs/Hash32"}
+      },
+      "additionalProperties": false
+    },
+    "DisputeEvidenceCommitted": {
+      "type": "object",
+      "required": ["job_id", "evidence_hash", "reference"],
+      "properties": {
+        "job_id": {"$ref": "#/$defs/U64"},
+        "evidence_hash": {"$ref": "#/$defs/Hash32"},
+        "reference": {"$ref": "#/$defs/BoundedReference"}
+      },
+      "additionalProperties": false
+    },
     "Unpaused": {
       "type": "object",
       "required": ["timestamp"],
@@ -330,6 +366,7 @@ topic header above. Every event data object rejects undeclared fields.
     },
     "Address": {"type": "string", "pattern": "^[GCA][A-Z2-7]{55}$"},
     "Hash32": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "BoundedReference": {"type": "string", "minLength": 1, "maxLength": 256},
     "U32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
     "U64": {"type": "integer", "minimum": 0},
     "I128": {"type": "integer"},
@@ -515,6 +552,74 @@ the latest checkpoint per channel and reject any voucher whose nonce is not
 strictly greater than the checkpoint when it was signed by a superseded key.
 Channels that have never rotated a signer have no checkpoint and accept
 vouchers from their original signer key.
+
+### `GuardianPaused` (v2)
+
+`GuardianPaused` is a new v2 event emitted when the configured emergency
+guardian pauses the contract. The guardian role is pause-only: it can pause
+but cannot unpause, and it has no authority over treasury, token, or job
+funds.
+
+- **Authorization**: only the address stored as the emergency guardian may
+  emit this event, and it must authorize the call. The admin may also pause
+  (emitting `Paused`), but the guardian cannot unpause; unpausing remains
+  admin-only and emits `Unpaused`.
+- **Data**: `timestamp` is the ledger timestamp at which the pause took
+  effect. The actor in the topic header is the guardian address.
+- **Failure cases**: a call from any address other than the guardian or admin
+  fails and emits no event; pausing an already-paused contract fails and
+  emits no event; the guardian calling unpause fails and emits no event.
+- **Boundary cases**: the guardian pausing a running contract succeeds and
+  emits exactly one `GuardianPaused`; a second pause attempt by the guardian
+  fails. The guardian has no other privileged entry points.
+
+### `RevisionRequested` and `RevisionSubmitted` (v2)
+
+These v2 events record the bounded evaluator revision-request loop that may
+occur before a job's final evaluation. A job may be sent back for revision at
+most the configured maximum number of times; each request and its matching
+resubmission is an explicit state transition.
+
+- **Authorization**: only the job's evaluator may request a revision
+  (`RevisionRequested`), and only the job's provider may submit the revised
+  deliverable (`RevisionSubmitted`). Each call must be authorized by the
+  acting address. The client cannot request revisions and the evaluator
+  cannot submit them.
+- **Data**: `job_id` identifies the job, `revision_count` is the 1-based
+  number of the revision request (monotonically increasing per job),
+  `reason_hash` is the hash of the off-chain revision rationale, and
+  `deliverable_hash` is the hash of the revised deliverable.
+- **State transitions**: a job in `Submitted` moves to `RevisionRequested`
+  on `RevisionRequested`; a job in `RevisionRequested` moves back to
+  `Submitted` on `RevisionSubmitted`. Final evaluation (approval, rejection,
+  or dispute) is only permitted from `Submitted`.
+- **Failure cases**: requesting a revision when the job is not in `Submitted`,
+  requesting more than the configured maximum number of revisions,
+  submitting a revision when the job is not in `RevisionRequested`, or a
+  call from an unauthorized address must fail and emit no event.
+- **Boundary cases**: the request that brings `revision_count` exactly to the
+  configured maximum succeeds; the next request fails. A resubmission with
+  `revision_count` equal to the pending request succeeds.
+
+### `DisputeEvidenceCommitted` (v2)
+
+`DisputeEvidenceCommitted` is a new v2 event emitted when a party to an open
+dispute commits an evidence hash together with a bounded reference to the
+off-chain evidence.
+
+- **Authorization**: only the job's client or provider may commit evidence,
+  and the committing party must authorize the call. The evaluator, guardian,
+  and any third party cannot commit evidence.
+- **Data**: `job_id` identifies the disputed job, `evidence_hash` is the
+  32-byte hash of the evidence payload, and `reference` is a bounded
+  off-chain reference string (1 to 256 bytes) locating the evidence. The
+  actor in the topic header is the committing party.
+- **Failure cases**: committing evidence for a job that is not in dispute,
+  committing an empty or over-long `reference`, or a call from an
+  unauthorized address must fail and emit no event.
+- **Boundary cases**: a `reference` of exactly 256 bytes succeeds; a
+  `reference` of 257 bytes fails. Multiple commits by the same party are
+  allowed while the dispute is open and each emits its own event.
 
 ## Compatibility rules
 

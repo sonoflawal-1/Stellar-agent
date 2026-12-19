@@ -479,3 +479,122 @@ fn cross_token_cancellation_and_failed_creation_preserve_liabilities() {
     assert_eq!(second_token_client.balance(&f.provider), BUDGET);
     assert_eq!(first_token_client.balance(&f.provider), 0);
 }
+
+/// Evaluator revision requests are bounded and only the assigned evaluator may
+/// request them; resubmission clears pending approvals and restores the job to
+/// `Submitted` so the quorum can be re-accumulated.
+#[test]
+fn evaluator_revision_requests_are_bounded_and_authorized() {
+    let f = Fixture::new();
+    let client = f.client();
+    let evaluator_a = Address::generate(&f.env);
+    let evaluator_b = Address::generate(&f.env);
+    let id = client.create_job_multi_eval_weighted(
+        &f.buyer,
+        &f.provider,
+        &vec![&f.env, evaluator_a.clone(), evaluator_b.clone()],
+        &vec![&f.env, 1, 1],
+        &2,
+        &f.token,
+        &BUDGET,
+        &f.description,
+    );
+
+    // Revisions are only allowed once the job has been submitted.
+    assert_eq!(
+        client.try_request_revision(&evaluator_a, &id, &f.description),
+        Err(Ok(Error::InvalidStatus.into()))
+    );
+
+    f.submit(id);
+    assert_eq!(client.approve_job(&evaluator_a, &id), 1);
+
+    // Only the assigned evaluator may request a revision.
+    let invocation = MockAuthInvoke {
+        contract: &f.contract,
+        fn_name: "request_revision",
+        args: (evaluator_a.clone(), id, f.description.clone()).into_val(&f.env),
+        sub_invokes: &[],
+    };
+    let buyer_auth = MockAuth {
+        address: &f.buyer,
+        invoke: &invocation,
+    };
+    let provider_auth = MockAuth {
+        address: &f.provider,
+        invoke: &invocation,
+    };
+    for auth in [buyer_auth, provider_auth] {
+        assert!(client
+            .mock_auths(&[auth])
+            .try_request_revision(&evaluator_a, &id, &f.description)
+            .is_err());
+    }
+    f.env.mock_all_auths();
+    assert!(client
+        .try_request_revision(&f.buyer, &id, &f.description)
+        .is_err());
+    assert!(client
+        .try_request_revision(&f.provider, &id, &f.description)
+        .is_err());
+
+    // The assigned evaluator can request a revision, which resets approvals.
+    client.request_revision(&evaluator_a, &id, &f.description);
+    assert_eq!(client.get_job(&id).unwrap().status, JobStatus::Submitted);
+    let quorum = client.get_evaluator_weights(&id).unwrap();
+    assert_eq!(quorum.accumulated_weight, 0);
+    assert!(!quorum.approvals.contains_key(evaluator_a.clone()));
+
+    // Resubmission restores the quorum flow.
+    f.submit(id);
+    assert_eq!(client.approve_job(&evaluator_a, &id), 1);
+    assert_eq!(client.approve_job(&evaluator_b, &id), 2);
+    assert_eq!(client.get_job(&id).unwrap().status, JobStatus::Completed);
+
+    // Revisions are rejected after completion.
+    assert_eq!(
+        client.try_request_revision(&evaluator_a, &id, &f.description),
+        Err(Ok(Error::InvalidStatus.into()))
+    );
+}
+
+/// The revision bound is enforced: once the maximum number of revisions has
+/// been requested, further requests fail with a typed error.
+#[test]
+fn evaluator_revision_requests_enforce_the_bound() {
+    let f = Fixture::new();
+    let client = f.client();
+    let evaluator_a = Address::generate(&f.env);
+    let evaluator_b = Address::generate(&f.env);
+    let id = client.create_job_multi_eval_weighted(
+        &f.buyer,
+        &f.provider,
+        &vec![&f.env, evaluator_a.clone(), evaluator_b.clone()],
+        &vec![&f.env, 1, 1],
+        &2,
+        &f.token,
+        &BUDGET,
+        &f.description,
+    );
+    f.submit(id);
+
+    let mut revisions = 0u32;
+    loop {
+        match client.try_request_revision(&evaluator_a, &id, &f.description) {
+            Ok(_) => {
+                revisions += 1;
+                f.submit(id);
+            }
+            Err(Ok(error)) => {
+                assert_eq!(error, Error::RevisionLimitExceeded);
+                break;
+            }
+            Err(_) => panic!("unexpected error variant"),
+        }
+    }
+    assert!(revisions > 0);
+    assert_eq!(
+        client.try_request_revision(&evaluator_b, &id, &f.description),
+        Err(Ok(Error::RevisionLimitExceeded.into()))
+    );
+}
