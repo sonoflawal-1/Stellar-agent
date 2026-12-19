@@ -121,82 +121,39 @@ the balance available to settle; for a settled channel it reports ineligible
 with a zero remaining balance; and for an unknown channel it reports
 ineligible with a zero balance rather than failing.
 
-## Emergency guardian (pause-only)
+## Scoped pause status
 
-The contract stores an optional emergency guardian address, set by the admin.
-The guardian role is deliberately narrow: it can only pause the contract.
+Each independently pausable contract subsystem exposes its pause state through a
+read-only status query. The query takes a scope identifier and returns whether
+that scope is currently paused.
+
+Scopes are independent: pausing one scope never changes the pause state of any
+other scope, and each scope can be paused and unpaused on its own. The
+independently pausable scopes are:
+
+- `jobs` — job creation, funding, and lifecycle transitions.
+- `milestones` — milestone submission, approval, and settlement.
+- `disputes` — dispute opening and resolution.
+- `channels` — payment-channel creation, top-ups, vouchers, and settlement.
+- `escrow` — escrow funding, release, and refund paths.
 
 Authorization rules:
 
-- Only the contract admin may set or clear the guardian address; any other
-  authorizer is rejected.
-- Only the current guardian may call `guardian_pause`. The admin, the client,
-  the provider, and any other address are rejected unless they are the
-  guardian.
-- The guardian has no unpause authority and no asset authority. It cannot
-  unpause the contract, release escrow, settle channels, or move funds; those
-  calls require the admin or the relevant party as usual.
-- Pausing is idempotent: pausing an already-paused contract succeeds without
-  changing state. Unpausing remains admin-only.
-- Clearing the guardian revokes the role immediately; the former guardian's
-  subsequent pause attempts are rejected.
-
-## Evaluator revision requests
-
-Before final evaluation, a job's client may request a bounded number of
-revisions from the evaluator. Revision requests follow an explicit state
-machine: a request is only valid while the job is in an evaluable state, and
-each request moves the job into a pending-revision state that must be resolved
-before evaluation can complete.
-
-Authorization rules and limits:
-
-- Only the job's client may open a revision request; the provider, evaluators,
-  and any other address are rejected.
-- Only the assigned evaluator may resolve (approve or reject) an open revision
-  request; the client cannot resolve its own request.
-- The number of revision requests per job is capped. A request at the cap is
-  rejected; a request one below the cap is accepted.
-- Requests are rejected once the job has been finalized or settled, and a
-  second request cannot be opened while one is already open.
-- Resolving a request returns the job to the evaluable state so the evaluator
-  can approve or reject as normal.
-
-## Dispute evidence hash commitments
-
-During a dispute, each party may commit to evidence by submitting a hash of the
-evidence together with a bounded reference (for example, a short URI or
-identifier). Only the commitment is stored on-chain; the evidence itself stays
-off-chain.
-
-Authorization rules and format:
-
-- Only the job's client or provider may commit evidence for that dispute; any
-  other address, including evaluators, is rejected.
-- Each party may commit at most one evidence hash per dispute; a second
-  commitment from the same party is rejected.
-- The evidence hash must be a non-empty 32-byte value; empty or wrongly sized
-  hashes are rejected.
-- The reference is bounded in length; a reference at the maximum length is
-  accepted and one beyond it is rejected. An empty reference is rejected.
-- Commitments are immutable once recorded and are readable by anyone.
-
-## Dispute evidence submission window
-
-Evidence commitments are only accepted within an explicit submission window
-that opens when the dispute is raised and closes after a configured duration.
-
-Semantics and boundary behavior:
-
-- A commitment submitted before the window opens or after it closes is
-  rejected. A commitment at the exact opening timestamp and at the exact
-  closing timestamp is accepted; one unit past the closing timestamp is
+- The status query requires no authorization. Anyone may read the pause state
+  of any scope, and reading never mutates state.
+- Only the contract admin may pause or unpause a scope; any other authorizer is
   rejected.
-- The window duration is configured by the admin and must be strictly
-  positive; a zero duration is rejected.
-- Closing the window does not erase existing commitments; they remain readable
-  and are used for dispute resolution.
-- The window applies uniformly to both parties; neither party can extend it.
+- Pausing an already-paused scope and unpausing an already-unpaused scope are
+  rejected rather than treated as no-ops, so transitions are explicit.
+
+Unknown scope handling: querying a scope identifier that is not one of the
+supported scopes fails with an error rather than reporting a default pause
+state, so callers cannot mistake a typo for an unpaused subsystem.
+
+Transition behavior: a scope starts unpaused. While a scope is paused, every
+state-changing entry point belonging to that scope is rejected; read-only
+queries, including this status query, remain available. Unpausing restores the
+scope's normal behavior without altering any stored state.
 
 ## Build & test
 

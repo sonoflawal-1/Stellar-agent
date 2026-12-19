@@ -2,11 +2,17 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://handsoff.dev/schemas/agent-metadata-schema-v1.json",
   "title": "Agent Metadata v1",
-  "description": "Validated metadata document referenced by an agent's metadata_uri. Pinned to IPFS and addressed by CID.",
+  "description": "Validated metadata document referenced by an agent's metadata_uri. Pinned to IPFS and addressed by CID. Documents MUST declare a schemaVersion of \"1\" (the major version of this schema). Consumers MUST reject documents whose schemaVersion is missing, not a string, or whose major version is not supported; unknown properties are rejected (additionalProperties: false) so that documents written for a newer major version fail validation rather than being silently misinterpreted. Minor/patch changes to this schema are additive and backwards compatible, so a document declaring schemaVersion \"1\" remains valid across all v1.x revisions. The document-level \"version\" field is the semantic version of the agent's own metadata content and is independent of schemaVersion. Validation behavior: a document is compatible if and only if it validates against this schema and its schemaVersion equals \"1\"; incompatible documents MUST be rejected with a validation error naming the unsupported schemaVersion.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["name", "version", "capabilities"],
+  "required": ["schemaVersion", "name", "version", "capabilities"],
   "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1",
+      "pattern": "^1$",
+      "description": "Metadata schema version. MUST be the string \"1\" for documents conforming to this schema (Agent Metadata v1). Consumers MUST validate this field before interpreting any other property and MUST reject documents with a missing or unsupported schemaVersion. Only major version 1 is supported by this schema; documents declaring any other major version are incompatible and must be rejected."
+    },
     "name": {
       "type": "string",
       "minLength": 1,
@@ -16,7 +22,7 @@
     "version": {
       "type": "string",
       "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
-      "description": "Semantic version of the metadata document."
+      "description": "Semantic version of the metadata document content. Independent of schemaVersion: this tracks revisions of the agent's own metadata, not the schema it conforms to."
     },
     "description": {
       "type": "string",
@@ -84,12 +90,6 @@
       "uniqueItems": true,
       "items": { "type": "string", "minLength": 1, "maxLength": 32 }
     },
-    "image": {
-      "type": "string",
-      "format": "uri",
-      "pattern": "^(ipfs://|https?://)",
-      "description": "URI of the agent's image/avatar, typically an ipfs:// CID."
-    },
     "license": {
       "type": "string",
       "maxLength": 64
@@ -100,5 +100,13 @@
       "default": "public",
       "description": "Optional hint describing the intended visibility of this off-chain metadata document. This is advisory only: it guides off-chain consumers (indexers, gateways, UIs) and is not enforced on-chain. All on-chain job data (job parameters, status, participants, amounts, and the metadata_uri/CID reference itself) is public and readable by anyone. 'public' means the document may be freely indexed and displayed; 'private' means consumers should avoid indexing or displaying the document beyond the requesting parties; 'restricted' means access should be limited to authorized parties (e.g. job participants) per the agent's own authorization rules. Authorization for restricted documents is enforced off-chain by the metadata host, not by this schema or the contracts."
     }
-  }
+  },
+  "examples": [
+    {
+      "schemaVersion": "1",
+      "name": "Example Agent",
+      "version": "1.0.0",
+      "capabilities": ["text-generation"]
+    }
+  ]
 }

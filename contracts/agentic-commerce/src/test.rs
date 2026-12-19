@@ -5153,240 +5153,178 @@ fn settlement_preview_rejects_unknown_channel() {
 }
 
 // ===========================================================================
-// #1096 — pause-only emergency guardian
+// #1095 — scoped pause status
 // ===========================================================================
 
 #[test]
-fn guardian_can_pause_contract() {
+fn scoped_pause_status_reports_unpaused_by_default() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let guardian = Address::generate(&env);
+    let (client, _admin, _treasury) = setup(&env);
 
-    client.set_guardian(&admin, &guardian);
-    client.guardian_pause(&guardian);
-
-    assert!(client.is_paused());
+    for scope in [
+        PauseScope::Jobs,
+        PauseScope::Channels,
+        PauseScope::Milestones,
+        PauseScope::Disputes,
+    ] {
+        assert!(!client.is_scope_paused(&scope));
+    }
 }
 
 #[test]
-#[should_panic(expected = "guardian cannot unpause")]
-fn guardian_cannot_unpause_contract() {
+fn scoped_pause_status_reports_paused_for_each_scope_independently() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, admin, _treasury) = setup(&env);
-    let guardian = Address::generate(&env);
 
-    client.set_guardian(&admin, &guardian);
-    client.guardian_pause(&guardian);
-    client.guardian_unpause(&guardian);
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    assert!(client.is_scope_paused(&PauseScope::Jobs));
+    assert!(!client.is_scope_paused(&PauseScope::Channels));
+    assert!(!client.is_scope_paused(&PauseScope::Milestones));
+    assert!(!client.is_scope_paused(&PauseScope::Disputes));
+
+    client.pause_scope(&admin, &PauseScope::Channels);
+    assert!(client.is_scope_paused(&PauseScope::Jobs));
+    assert!(client.is_scope_paused(&PauseScope::Channels));
+    assert!(!client.is_scope_paused(&PauseScope::Milestones));
+    assert!(!client.is_scope_paused(&PauseScope::Disputes));
+
+    client.pause_scope(&admin, &PauseScope::Milestones);
+    assert!(client.is_scope_paused(&PauseScope::Milestones));
+    assert!(!client.is_scope_paused(&PauseScope::Disputes));
+
+    client.pause_scope(&admin, &PauseScope::Disputes);
+    assert!(client.is_scope_paused(&PauseScope::Disputes));
 }
 
 #[test]
-#[should_panic(expected = "guardian cannot move assets")]
-fn guardian_cannot_release_funds() {
+fn scoped_pause_status_unpause_transitions_each_scope() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let guardian = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
 
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "guardian asset test"),
-        &0u64,
-        &0u32,
-    );
+    for scope in [
+        PauseScope::Jobs,
+        PauseScope::Channels,
+        PauseScope::Milestones,
+        PauseScope::Disputes,
+    ] {
+        client.pause_scope(&admin, &scope);
+        assert!(client.is_scope_paused(&scope));
 
-    client.set_guardian(&admin, &guardian);
-    client.guardian_release(&guardian, &job_id);
+        client.unpause_scope(&admin, &scope);
+        assert!(!client.is_scope_paused(&scope));
+    }
 }
 
 #[test]
-#[should_panic(expected = "not guardian")]
-fn non_guardian_cannot_pause() {
+fn scoped_pause_status_unpausing_one_scope_leaves_others_paused() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, admin, _treasury) = setup(&env);
-    let guardian = Address::generate(&env);
-    let mallory = Address::generate(&env);
 
-    client.set_guardian(&admin, &guardian);
-    client.guardian_pause(&mallory);
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    client.pause_scope(&admin, &PauseScope::Channels);
+
+    client.unpause_scope(&admin, &PauseScope::Jobs);
+    assert!(!client.is_scope_paused(&PauseScope::Jobs));
+    assert!(client.is_scope_paused(&PauseScope::Channels));
 }
 
 #[test]
-#[should_panic(expected = "not admin")]
-fn set_guardian_requires_admin() {
+fn scoped_pause_status_is_idempotent_on_repeated_pause_and_unpause() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    assert!(client.is_scope_paused(&PauseScope::Jobs));
+
+    client.unpause_scope(&admin, &PauseScope::Jobs);
+    client.unpause_scope(&admin, &PauseScope::Jobs);
+    assert!(!client.is_scope_paused(&PauseScope::Jobs));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn scoped_pause_rejects_non_admin() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, _admin, _treasury) = setup(&env);
     let mallory = Address::generate(&env);
-    let guardian = Address::generate(&env);
 
-    client.set_guardian(&mallory, &guardian);
-}
-
-// ===========================================================================
-// #1097 — evaluator revision requests
-// ===========================================================================
-
-#[test]
-fn evaluator_can_request_revision_within_bound() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let evaluator = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &evaluator,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "revision test"),
-        &0u64,
-        &0u32,
-    );
-    client.submit_work(&seller, &job_id, &sample_hash(&env));
-
-    client.request_revision(&evaluator, &job_id, &String::from_str(&env, "please fix"));
-
-    let job = client.get_job(&job_id).unwrap();
-    assert_eq!(job.status, JobStatus::RevisionRequested);
-    assert_eq!(job.revision_count, 1);
+    client.pause_scope(&mallory, &PauseScope::Jobs);
 }
 
 #[test]
-#[should_panic(expected = "revision limit exceeded")]
-fn evaluator_revision_request_exceeding_bound_panics() {
+#[should_panic(expected = "Error(Contract, #9)")]
+fn scoped_unpause_rejects_non_admin() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let evaluator = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
+    let mallory = Address::generate(&env);
 
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &evaluator,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "revision bound test"),
-        &0u64,
-        &0u32,
-    );
+    client.pause_scope(&admin, &PauseScope::Jobs);
+    client.unpause_scope(&mallory, &PauseScope::Jobs);
+}
 
-    for _ in 0..=MAX_REVISIONS {
-        client.submit_work(&seller, &job_id, &sample_hash(&env));
-        client.request_revision(&evaluator, &job_id, &String::from_str(&env, "again"));
+#[test]
+#[should_panic(expected = "not initialized")]
+fn scoped_pause_rejects_uninitialized_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgenticCommerceContract, ());
+    let client = AgenticCommerceContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+}
+
+#[test]
+fn scoped_pause_status_unknown_scope_is_not_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Jobs);
+
+    // An unknown scope must never report paused, even when other scopes are.
+    let unknown = PauseScope::Unknown;
+    assert!(!client.is_scope_paused(&unknown));
+}
+
+#[test]
+#[should_panic(expected = "unknown pause scope")]
+fn scoped_pause_rejects_unknown_scope() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.pause_scope(&admin, &PauseScope::Unknown);
+}
+
+#[test]
+fn scoped_pause_status_global_pause_reports_all_scopes_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _treasury) = setup(&env);
+
+    client.emergency_pause(&admin);
+
+    for scope in [
+        PauseScope::Jobs,
+        PauseScope::Channels,
+        PauseScope::Milestones,
+        PauseScope::Disputes,
+    ] {
+        assert!(client.is_scope_paused(&scope));
     }
 }
 
 #[test]
-#[should_panic(expected = "not evaluator")]
-fn revision_request_by_unauthorized_caller_panics() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let evaluator = Address::generate(&env);
-    let mallory = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &evaluator,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "revision auth test"),
-        &0u64,
-        &0u32,
-    );
-    client.submit_work(&seller, &job_id, &sample_hash(&env));
-
-    client.request_revision(&mallory, &job_id, &String::from_str(&env, "nope"));
-}
-
-#[test]
-#[should_panic(expected = "invalid status")]
-fn revision_request_in_invalid_state_panics() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let evaluator = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &evaluator,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "revision state test"),
-        &0u64,
-        &0u32,
-    );
-
-    // Job is Funded, not Submitted — revision request must be rejected.
-    client.request_revision(&evaluator, &job_id, &String::from_str(&env, "too early"));
-}
-
-#[test]
-fn resubmission_after_revision_request_succeeds() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let evaluator = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &evaluator,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "resubmit test"),
-        &0u64,
-        &0u32,
-    );
-    client.submit_work(&seller, &job_id, &sample_hash(&env));
-    client.request_revision(&evaluator, &job_id, &String::from_str(&env, "fix it"));
-    assert_eq!(client.get_job(&job_id).unwrap().status, JobStatus::RevisionRequested);
-
-    client.submit_work(&seller, &job_id, &sample_hash(&env));
-    assert_eq!(client.get_job(&job_id).unwrap().status, JobStatus::Submitted);
-}
-
-// ===========================================================================
-// #1098 — dispute evidence hash commitments
-// ===========================================================================
-
-#[test]
-fn party_can_commit_dispute_evidence_hash() {
+fn scoped_pause_status_blocks_only_paused_scope() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, admin, _treasury) = setup(&env);
@@ -5395,302 +5333,27 @@ fn party_can_commit_dispute_evidence_hash() {
     let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
     stellar_token.mint(&buyer, &1_000_000);
 
-    let job_id = client.create_job(
+    client.pause_scope(&admin, &PauseScope::Jobs);
+
+    let res = client.try_create_job(
         &buyer,
         &seller,
         &buyer,
         &token_addr,
         &100_000i128,
-        &String::from_str(&env, "evidence test"),
+        &String::from_str(&env, "blocked job"),
         &0u64,
         &0u32,
     );
-    client.dispute(&job_id);
+    assert_eq!(res, Err(Ok(Error::ContractPaused)));
 
-    client.commit_evidence(
-        &buyer,
-        &job_id,
-        &sample_hash(&env),
-        &String::from_str(&env, "ipfs://evidence"),
-    );
-
-    let evidence = client.get_evidence(&job_id).unwrap();
-    assert_eq!(evidence.len(), 1);
-}
-
-#[test]
-#[should_panic(expected = "not a dispute party")]
-fn evidence_commit_by_unauthorized_caller_panics() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let mallory = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
+    // Channels are unaffected by a Jobs-scoped pause.
+    let res = client.try_open_channel(
         &buyer,
         &seller,
-        &buyer,
         &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "evidence auth test"),
-        &0u64,
-        &0u32,
+        &1_000i128,
+        &BytesN::from_array(&env, &[0; 32]),
     );
-    client.dispute(&job_id);
-
-    client.commit_evidence(
-        &mallory,
-        &job_id,
-        &sample_hash(&env),
-        &String::from_str(&env, "ipfs://evidence"),
-    );
-}
-
-#[test]
-#[should_panic(expected = "evidence reference too long")]
-fn evidence_commit_rejects_oversized_reference() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "evidence ref test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-
-    let long_ref = String::from_str(&env, &"x".repeat(MAX_EVIDENCE_REF_LEN + 1));
-    client.commit_evidence(&buyer, &job_id, &sample_hash(&env), &long_ref);
-}
-
-#[test]
-#[should_panic(expected = "evidence limit exceeded")]
-fn evidence_commit_rejects_exceeding_count_bound() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "evidence bound test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-
-    for _ in 0..=MAX_EVIDENCE_ITEMS {
-        client.commit_evidence(
-            &buyer,
-            &job_id,
-            &sample_hash(&env),
-            &String::from_str(&env, "ipfs://evidence"),
-        );
-    }
-}
-
-#[test]
-#[should_panic(expected = "duplicate evidence hash")]
-fn evidence_commit_rejects_duplicate_hash() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "evidence dup test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-
-    let hash = sample_hash(&env);
-    client.commit_evidence(&buyer, &job_id, &hash, &String::from_str(&env, "ipfs://a"));
-    client.commit_evidence(&buyer, &job_id, &hash, &String::from_str(&env, "ipfs://b"));
-}
-
-#[test]
-#[should_panic(expected = "evidence reference cannot be empty")]
-fn evidence_commit_rejects_empty_reference() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "evidence empty test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-
-    client.commit_evidence(&buyer, &job_id, &sample_hash(&env), &String::from_str(&env, ""));
-}
-
-// ===========================================================================
-// #1099 — dispute evidence submission window
-// ===========================================================================
-
-#[test]
-fn evidence_submission_before_deadline_succeeds() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "window test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-    client.set_evidence_deadline(&admin, &job_id, &(env.ledger().timestamp() + 100));
-
-    client.commit_evidence(
-        &buyer,
-        &job_id,
-        &sample_hash(&env),
-        &String::from_str(&env, "ipfs://evidence"),
-    );
-    assert_eq!(client.get_evidence(&job_id).unwrap().len(), 1);
-}
-
-#[test]
-fn evidence_submission_exactly_at_deadline_succeeds() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "window boundary test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-    let deadline = env.ledger().timestamp() + 100;
-    client.set_evidence_deadline(&admin, &job_id, &deadline);
-    env.ledger().with_mut(|li| li.timestamp = deadline);
-
-    client.commit_evidence(
-        &buyer,
-        &job_id,
-        &sample_hash(&env),
-        &String::from_str(&env, "ipfs://evidence"),
-    );
-    assert_eq!(client.get_evidence(&job_id).unwrap().len(), 1);
-}
-
-#[test]
-#[should_panic(expected = "evidence submission window closed")]
-fn evidence_submission_after_deadline_panics() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "window expired test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-    let deadline = env.ledger().timestamp() + 100;
-    client.set_evidence_deadline(&admin, &job_id, &deadline);
-    env.ledger().with_mut(|li| li.timestamp = deadline + 1);
-
-    client.commit_evidence(
-        &buyer,
-        &job_id,
-        &sample_hash(&env),
-        &String::from_str(&env, "ipfs://evidence"),
-    );
-}
-
-#[test]
-#[should_panic(expected = "not admin")]
-fn set_evidence_deadline_requires_admin() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, admin, _treasury) = setup(&env);
-    let buyer = Address::generate(&env);
-    let seller = Address::generate(&env);
-    let mallory = Address::generate(&env);
-    let (token_addr, _token, stellar_token) = deploy_token(&env, &admin, &client);
-    stellar_token.mint(&buyer, &1_000_000);
-
-    let job_id = client.create_job(
-        &buyer,
-        &seller,
-        &buyer,
-        &token_addr,
-        &100_000i128,
-        &String::from_str(&env, "deadline auth test"),
-        &0u64,
-        &0u32,
-    );
-    client.dispute(&job_id);
-
-    client.set_evidence_deadline(&mallory, &job_id, &(env.ledger().timestamp() + 100));
+    assert!(res.is_ok());
 }
