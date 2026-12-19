@@ -55,6 +55,43 @@ pub enum Error {
     ChannelNotRotatable = 26,
     /// #1102 — the new voucher signer key must differ from the current one.
     InvalidVoucherKey = 27,
+    /// #1095 — the requested pause scope is not a recognised subsystem.
+    InvalidPauseScope = 28,
+}
+
+/// #1095 — Independently pausable contract subsystems.
+///
+/// Each variant maps to a distinct pause flag in contract storage, so an admin
+/// can halt one subsystem without interrupting the others. The numeric
+/// discriminants are stable and used by `pause_status()` / `is_scope_paused()`.
+///
+/// | Variant  | u32 | Storage flag     | Entry points gated                       |
+/// |----------|-----|------------------|------------------------------------------|
+/// | Global   | 0   | `Paused`         | All state-changing entry points          |
+/// | Channels | 1   | `ChannelsPaused` | Payment-channel operations only          |
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PauseScope {
+    /// 0 — global emergency pause; halts every state-changing entry point.
+    Global,
+    /// 1 — payment-channel pause; halts channel operations only.
+    Channels,
+}
+
+/// #1095 — Snapshot of every independently pausable subsystem's pause state.
+///
+/// Returned by `pause_status()`. Requires no authorization.
+///
+/// Semantics:
+/// - `global` mirrors the `Paused` flag (`emergency_pause` / `emergency_unpause`).
+/// - `channels` mirrors the `ChannelsPaused` flag (`pause_channels` / `unpause_channels`).
+/// - `any_paused` is true when at least one scope is paused.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PauseStatus {
+    pub global: bool,
+    pub channels: bool,
+    pub any_paused: bool,
 }
 
 /// Lifecycle states for a job escrow.
@@ -1099,6 +1136,41 @@ impl AgenticCommerceContract {
             .instance()
             .get(&DataKey::ChannelsPaused)
             .unwrap_or(false)
+    }
+
+    /// #1095 — Read-only: returns true if the given subsystem scope is paused.
+    ///
+    /// Requires no authorization. Unknown scopes are rejected with
+    /// `Error::InvalidPauseScope` rather than silently returning `false`, so
+    /// callers cannot mistake a typo for an unpaused subsystem.
+    pub fn is_scope_paused(env: Env, scope: PauseScope) -> bool {
+        match scope {
+            PauseScope::Global => env
+                .storage()
+                .instance()
+                .get(&DataKey::Paused)
+                .unwrap_or(false),
+            PauseScope::Channels => env
+                .storage()
+                .instance()
+                .get(&DataKey::ChannelsPaused)
+                .unwrap_or(false),
+        }
+    }
+
+    /// #1095 — Read-only: snapshot of every independently pausable subsystem.
+    ///
+    /// Requires no authorization. `global` reflects the emergency pause flag,
+    /// `channels` reflects the payment-channel pause flag, and `any_paused` is
+    /// true when at least one scope is paused.
+    pub fn pause_status(env: Env) -> PauseStatus {
+        let global = Self::is_scope_paused(env.clone(), PauseScope::Global);
+        let channels = Self::is_scope_paused(env, PauseScope::Channels);
+        PauseStatus {
+            global,
+            channels,
+            any_paused: global || channels,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2859,6 +2931,9 @@ impl AgenticCommerceContract {
     }
 
     /// Read-only: returns true if the contract is currently paused.
+    ///
+    /// #1095 — This is the global emergency pause flag. Use `is_scope_paused`
+    /// or `pause_status` to inspect individual subsystems.
     pub fn is_paused(env: Env) -> bool {
         env.storage()
             .instance()

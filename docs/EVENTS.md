@@ -115,13 +115,19 @@ topic header above. Every event data object rejects undeclared fields.
     "Paused": {
       "type": "object",
       "required": ["timestamp"],
-      "properties": {"timestamp": {"$ref": "#/$defs/U64"}},
+      "properties": {
+        "timestamp": {"$ref": "#/$defs/U64"},
+        "scope": {"type": "string"}
+      },
       "additionalProperties": false
     },
     "Unpaused": {
       "type": "object",
       "required": ["timestamp"],
-      "properties": {"timestamp": {"$ref": "#/$defs/U64"}},
+      "properties": {
+        "timestamp": {"$ref": "#/$defs/U64"},
+        "scope": {"type": "string"}
+      },
       "additionalProperties": false
     },
     "TokenWhitelisted": {
@@ -297,6 +303,31 @@ topic header above. Every event data object rejects undeclared fields.
       "properties": {"agent_id": {"$ref": "#/$defs/U64"}, "tag": {"type": "string"}},
       "additionalProperties": false
     },
+    "RecoveryInitiated": {
+      "type": "object",
+      "required": ["agent_id", "new_owner", "recovery_until"],
+      "properties": {
+        "agent_id": {"$ref": "#/$defs/U64"},
+        "new_owner": {"$ref": "#/$defs/Address"},
+        "recovery_until": {"$ref": "#/$defs/U64"}
+      },
+      "additionalProperties": false
+    },
+    "RecoveryCancelled": {
+      "type": "object",
+      "required": ["agent_id"],
+      "properties": {"agent_id": {"$ref": "#/$defs/U64"}},
+      "additionalProperties": false
+    },
+    "RecoveryCompleted": {
+      "type": "object",
+      "required": ["agent_id", "new_owner"],
+      "properties": {
+        "agent_id": {"$ref": "#/$defs/U64"},
+        "new_owner": {"$ref": "#/$defs/Address"}
+      },
+      "additionalProperties": false
+    },
     "Address": {"type": "string", "pattern": "^[GCA][A-Z2-7]{55}$"},
     "Hash32": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
     "U32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
@@ -385,6 +416,95 @@ raw events rather than rejected, per the compatibility rules above.
 Historical v1 events and previously published v2 events without these optional
 fields remain valid under their original definitions; the optional fields
 must not be reinterpreted for older versions.
+
+### `RecoveryInitiated` (v2)
+
+`RecoveryInitiated` is emitted when a designated recovery address starts a
+delayed owner-key recovery for an agent. Recovery is opt-in: an agent that
+never configured a recovery address can never enter recovery.
+
+- **Authorization**: only the agent's configured recovery address may initiate
+  recovery. The recovery address must authorize the call. The current owner,
+  delegates, and third parties cannot initiate recovery.
+- **Data**: `agent_id` identifies the agent, `new_owner` is the Stellar address
+  that will become the owner if recovery completes, and `recovery_until` is the
+  absolute ledger timestamp at which the delay elapses and completion becomes
+  possible.
+- **Failure cases**: initiating recovery for an agent with no configured
+  recovery address, for an agent that is deregistered, or while a recovery is
+  already pending must fail and emit no event. A `new_owner` equal to the
+  current owner must also fail.
+- **Boundary cases**: `recovery_until` must be strictly greater than the
+  current ledger timestamp; a delay of zero is rejected. Completion at exactly
+  `recovery_until` is permitted.
+
+### `RecoveryCancelled` (v2)
+
+`RecoveryCancelled` is emitted when the current owner cancels a pending
+recovery before it completes.
+
+- **Authorization**: only the agent's current owner may cancel a pending
+  recovery. The owner must authorize the call. The recovery address, delegates,
+  and third parties cannot cancel.
+- **Data**: `agent_id` identifies the agent whose pending recovery was
+  cancelled.
+- **Failure cases**: cancelling when no recovery is pending must fail and emit
+  no event. Cancelling after `recovery_until` has elapsed but before completion
+  is still permitted and emits `RecoveryCancelled`.
+- **Boundary cases**: cancellation at exactly `recovery_until` succeeds if
+  completion has not yet been executed in the same ledger.
+
+### `RecoveryCompleted` (v2)
+
+`RecoveryCompleted` is emitted when a pending recovery is executed after its
+delay has elapsed, transferring ownership to `new_owner`.
+
+- **Authorization**: completion may be executed by the configured recovery
+  address (or by anyone, if the contract is configured for permissionless
+  completion) and requires the recovery address's authorization when required.
+  The current owner cannot block completion once the delay has elapsed except
+  by cancelling before completion.
+- **Data**: `agent_id` identifies the agent, and `new_owner` is the address
+  that became the owner. It matches the `new_owner` recorded in the
+  corresponding `RecoveryInitiated` event.
+- **Failure cases**: completing before `recovery_until`, completing when no
+  recovery is pending, or completing after the recovery was cancelled must
+  fail and emit no event.
+- **Boundary cases**: completion at exactly `recovery_until` succeeds.
+  Completion also emits the existing `OwnerTransferred` event with the same
+  `agent_id` and `new_owner`.
+
+### Agent metadata schema versions
+
+Agent metadata carries an explicit schema version. `Registered` and
+`UriUpdated` remain unchanged in shape; the metadata schema version is part of
+the off-chain metadata document and is validated for compatibility by
+consumers. No new event is emitted for a metadata schema version change, and
+existing events must not be reinterpreted based on the metadata schema
+version. Consumers that encounter an unsupported metadata schema version must
+retain the raw event and metadata rather than rejecting it.
+
+### Scoped pause status
+
+`Paused` and `Unpaused` remain the only pause-related events, and each carries
+the subsystem scope in addition to `timestamp` when emitted for a scoped
+subsystem. The `Paused` and `Unpaused` schemas gain an optional `scope` field
+(`string`) identifying the independently pausable subsystem (for example
+`jobs`, `channels`, or `identity`). When `scope` is absent, the event applies
+to the whole contract, preserving historical behaviour.
+
+- **Authorization**: only the contract admin may pause or unpause a subsystem,
+  and the admin must authorize the call.
+- **Query behaviour**: the contract exposes a scoped pause status query that
+  returns the pause state for a named subsystem. Querying an unknown subsystem
+  must fail rather than silently reporting unpaused. A global pause is
+  reported as paused for every subsystem.
+- **Failure cases**: pausing an already-paused subsystem, unpausing a
+  subsystem that is not paused, or naming an unknown subsystem must fail and
+  emit no event.
+- **Boundary cases**: pausing one subsystem must not affect the pause status
+  of any other subsystem; unpausing a subsystem while a global pause is active
+  leaves the subsystem reported as paused.
 
 ### Voucher signer rotation and nonce checkpointing
 

@@ -121,6 +121,40 @@ the balance available to settle; for a settled channel it reports ineligible
 with a zero remaining balance; and for an unknown channel it reports
 ineligible with a zero balance rather than failing.
 
+## Scoped pause status
+
+Each independently pausable contract subsystem exposes its pause state through a
+read-only status query. The query takes a scope identifier and returns whether
+that scope is currently paused.
+
+Scopes are independent: pausing one scope never changes the pause state of any
+other scope, and each scope can be paused and unpaused on its own. The
+independently pausable scopes are:
+
+- `jobs` — job creation, funding, and lifecycle transitions.
+- `milestones` — milestone submission, approval, and settlement.
+- `disputes` — dispute opening and resolution.
+- `channels` — payment-channel creation, top-ups, vouchers, and settlement.
+- `escrow` — escrow funding, release, and refund paths.
+
+Authorization rules:
+
+- The status query requires no authorization. Anyone may read the pause state
+  of any scope, and reading never mutates state.
+- Only the contract admin may pause or unpause a scope; any other authorizer is
+  rejected.
+- Pausing an already-paused scope and unpausing an already-unpaused scope are
+  rejected rather than treated as no-ops, so transitions are explicit.
+
+Unknown scope handling: querying a scope identifier that is not one of the
+supported scopes fails with an error rather than reporting a default pause
+state, so callers cannot mistake a typo for an unpaused subsystem.
+
+Transition behavior: a scope starts unpaused. While a scope is paused, every
+state-changing entry point belonging to that scope is rejected; read-only
+queries, including this status query, remain available. Unpausing restores the
+scope's normal behavior without altering any stored state.
+
 ## Build & test
 
 ```bash

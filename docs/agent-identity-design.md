@@ -98,3 +98,165 @@ page 2: list_agents(start_id=21, limit=20)
 Because IDs are append-only and gaps are skipped, callers do not need to
 handle "holes" themselves. The function returns fewer than `limit` items only
 when the end of the registry has been reached.
+
+---
+
+## Delayed owner-key recovery (closes #1092)
+
+Owner-key recovery is **opt-in**. An agent owner may nominate a recovery
+address (`initiate_recovery`) that can take over ownership of the agent only
+after a configurable delay has elapsed. The delay exists so that a
+compromised or lost key does not immediately hand control to an attacker: the
+current owner retains a window in which to cancel the pending recovery.
+
+### Flow
+
+1. **Initiate** — `initiate_recovery(agent_id, recovery_address, delay_secs)`
+   records a pending recovery entry (recovery address, initiation timestamp,
+   delay) in persistent storage. Only the agent's current owner may initiate.
+2. **Cancel** — `cancel_recovery(agent_id)` clears the pending entry. Only the
+   agent's current owner may cancel. Cancellation is always allowed while the
+   recovery is pending, including after the delay has elapsed but before it is
+   finalized.
+3. **Finalize** — `finalize_recovery(agent_id)` transfers ownership to the
+   nominated recovery address. Only the nominated recovery address may
+   finalize, and only once the delay has elapsed.
+
+### Authorization rules
+
+| Action     | Authorized caller                                   |
+|------------|-----------------------------------------------------|
+| Initiate   | Current agent owner                                 |
+| Cancel     | Current agent owner                                 |
+| Finalize   | Nominated recovery address (after delay elapsed)    |
+
+Any other caller is rejected with an authorization error. Initiating a
+recovery when one is already pending is rejected; the owner must cancel the
+existing request first.
+
+### Delay boundary semantics
+
+- The delay is measured in ledger seconds (`env.ledger().timestamp()`).
+- Finalization is permitted when `now >= initiated_at + delay_secs`
+  (inclusive boundary). A call at exactly `initiated_at + delay_secs`
+  succeeds; a call one second earlier fails with a "delay not elapsed" error.
+- A delay of `0` is rejected at initiation time: recovery must always have a
+  non-zero cancellation window.
+- Timestamps are compared with saturating arithmetic so an overflow cannot
+  shorten the delay.
+
+### Security constraints
+
+- Recovery is opt-in: no recovery address exists unless the owner explicitly
+  initiates one.
+- The pending recovery entry is deleted on both cancellation and
+  finalization, so a finalized recovery cannot be replayed.
+- Ownership transfer via recovery updates `OwnerToId` atomically: the old
+  owner's slot is freed and the new owner's slot is claimed, preserving the
+  duplicate-address guard.
+- Only one pending recovery may exist per agent at a time.
+
+---
+
+## Agent metadata schema versioning (closes #1093)
+
+Agent metadata is versioned explicitly so that off-chain consumers and
+on-chain validation can agree on the shape of the data.
+
+### Schema versions
+
+- `METADATA_SCHEMA_VERSION` is the current schema version supported by the
+  contract (currently `1`).
+- Each stored agent record carries the schema version it was written with.
+- Supported versions are the current version and any explicitly listed
+  backward-compatible versions. Versions outside the supported set are
+  rejected.
+
+### Compatibility validation rules
+
+- On write (`register` / metadata update), the supplied metadata version must
+  be in the supported set; unknown or future versions are rejected with a
+  typed error.
+- On read, records written with an older supported version are upgraded
+  in-memory to the current shape before being returned; the stored version is
+  not silently rewritten.
+- Version `0` (unversioned legacy data) is treated as incompatible and
+  rejected rather than guessed at.
+- Version comparison is exact-match against the supported list — no range
+  assumptions are made about future versions.
+
+### Authorization rules
+
+- Only the agent's current owner may set or update metadata, including its
+  schema version.
+- Read paths (`get_agent`, `list_agents`) are permissionless and always return
+  metadata normalized to the current schema version.
+
+---
+
+## Delegate permission invariants (closes #1094)
+
+Delegates are granted a permission bitmask and an optional expiry. The
+following invariants are enforced and covered by property-based tests.
+
+### Permission masks
+
+- Permissions are a bitmask; each defined permission is a single bit.
+- A mask of `0` grants no permissions and is rejected at grant time.
+- Bits outside the defined permission set are rejected; unknown bits are never
+  silently ignored.
+- Permission checks use bitwise AND: a caller holds a permission iff the
+  corresponding bit is set in the delegate's mask.
+
+### Expiry boundaries
+
+- An expiry of `0` means "no expiry" (permanent delegation).
+- A delegation is valid while `now < expires_at`; at `now == expires_at` the
+  delegation is expired (exclusive upper bound).
+- Expired delegations are treated as absent: they grant no permissions and
+  cannot be extended without re-granting.
+
+### Caller authorization
+
+- Only the agent's current owner may grant, revoke, or update a delegate.
+- A delegate may exercise only the permissions present in its mask and only
+  while unexpired.
+- Revocation takes effect immediately, regardless of expiry.
+- A delegate cannot grant permissions to another address (no transitive
+  delegation).
+
+### Property-test coverage
+
+Property tests generate random permission masks, expiry timestamps, and
+caller identities and assert:
+
+- grant/revoke round-trips restore the prior permission state;
+- permission checks never succeed for bits not present in the mask;
+- expiry boundary behaviour holds at `expires_at - 1`, `expires_at`, and
+  `expires_at + 1`;
+- unauthorized callers are rejected for every mutating delegate operation.
+
+---
+
+## Scoped pause status (closes #1095)
+
+Independently pausable subsystems expose their pause state through a scoped
+status query.
+
+### Behaviour
+
+- `pause_status(scope)` returns whether the given subsystem scope is paused.
+- Each subsystem (e.g. registration, metadata, delegation, recovery) has its
+  own pause flag; pausing one scope does not affect others.
+- An unknown scope is rejected with a typed error rather than defaulting to
+  "not paused".
+- A global pause, if configured, is reported as paused for every scope.
+
+### Authorization rules
+
+- `pause_status` is a read-only, permissionless query: any caller may inspect
+  pause state.
+- Mutating pause/unpause operations are restricted to the contract admin and
+  are rejected for all other callers.
+- Pausing an already-paused scope (or unpausing an unpaused scope) is a no-op
+  and does not error.
