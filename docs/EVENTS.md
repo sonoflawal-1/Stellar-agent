@@ -286,13 +286,19 @@ topic header above. Every event data object rejects undeclared fields.
     "Registered": {
       "type": "object",
       "required": ["agent_id"],
-      "properties": {"agent_id": {"$ref": "#/$defs/U64"}},
+      "properties": {
+        "agent_id": {"$ref": "#/$defs/U64"},
+        "metadata_hash": {"$ref": "#/$defs/Hash32"}
+      },
       "additionalProperties": false
     },
     "UriUpdated": {
       "type": "object",
       "required": ["agent_id"],
-      "properties": {"agent_id": {"$ref": "#/$defs/U64"}},
+      "properties": {
+        "agent_id": {"$ref": "#/$defs/U64"},
+        "metadata_hash": {"$ref": "#/$defs/Hash32"}
+      },
       "additionalProperties": false
     },
     "AgentDeregistered": {
@@ -337,6 +343,18 @@ topic header above. Every event data object rejects undeclared fields.
       "type": "object",
       "required": ["agent_id", "tag"],
       "properties": {"agent_id": {"$ref": "#/$defs/U64"}, "tag": {"type": "string"}},
+      "additionalProperties": false
+    },
+    "BadgeIssuerGranted": {
+      "type": "object",
+      "required": ["issuer"],
+      "properties": {"issuer": {"$ref": "#/$defs/Address"}},
+      "additionalProperties": false
+    },
+    "BadgeIssuerRevoked": {
+      "type": "object",
+      "required": ["issuer"],
+      "properties": {"issuer": {"$ref": "#/$defs/Address"}},
       "additionalProperties": false
     },
     "RecoveryInitiated": {
@@ -510,6 +528,94 @@ delay has elapsed, transferring ownership to `new_owner`.
 - **Boundary cases**: completion at exactly `recovery_until` succeeds.
   Completion also emits the existing `OwnerTransferred` event with the same
   `agent_id` and `new_owner`.
+
+### `Registered` and `UriUpdated` metadata content hashes (v2)
+
+`Registered` and `UriUpdated` gain an optional `metadata_hash` field
+(`Hash32`). It is the 32-byte content hash of the off-chain metadata document
+referenced by the agent's metadata URI, allowing consumers to verify that the
+document they fetched matches what the agent committed on-chain.
+
+- **Authorization**: `Registered` is authorized by the registering agent
+  address; `UriUpdated` is authorized by the agent's current owner or an
+  authorized delegate holding the metadata-update permission. The acting
+  address must authorize the call.
+- **Data**: `agent_id` identifies the agent and `metadata_hash` is the
+  SHA-256 digest of the metadata document bytes. The hash is committed
+  alongside the URI in the same call; the contract does not fetch or validate
+  the document itself.
+- **Failure cases**: a call from an unauthorized address, or a `metadata_hash`
+  that is not exactly 32 bytes, must fail and emit no event. Updating the URI
+  without supplying a hash is permitted and emits `UriUpdated` with
+  `metadata_hash` absent.
+- **Boundary cases**: a hash of exactly 32 bytes succeeds; a 31-byte or
+  33-byte value fails. When `metadata_hash` is absent, consumers must treat
+  the content hash as unspecified and must not infer one from the URI. A
+  subsequent `UriUpdated` that omits `metadata_hash` clears any previously
+  committed hash for that agent.
+- **Compatibility**: historical v1 events and previously published v2 events
+  without `metadata_hash` remain valid under their original definitions; the
+  field must not be reinterpreted for older versions.
+
+### `BadgeIssuerGranted` and `BadgeIssuerRevoked` (v2)
+
+`BadgeIssuerGranted` is emitted when the contract admin authorizes an address
+to issue and revoke capability badges. `BadgeIssuerRevoked` is emitted when
+that authorization is withdrawn. Both events are auditable issuer-change
+records: the actor in the topic header is the admin who performed the change
+and the `issuer` field is the affected address.
+
+- **Authorization**: only the contract admin may grant or revoke badge issuer
+  status, and the admin must authorize the call. Issuers cannot grant or
+  revoke other issuers, and no third party may do so.
+- **Data**: `issuer` is the Stellar address whose badge-issuing authority was
+  granted or revoked. The actor in the topic header is the admin address, so
+  the pair `(actor, issuer)` fully identifies the change.
+- **Failure cases**: granting issuer status to an address that is already an
+  issuer, revoking issuer status from an address that is not an issuer, or a
+  call from any address other than the admin must fail and emit no event.
+  Revoking an issuer does not retroactively revoke badges already issued by
+  that address; those badges remain valid until they expire or are revoked.
+- **Boundary cases**: granting and then revoking the same address in
+  successive ledgers succeeds and emits one event per change. An issuer that
+  has been revoked can be granted again later, emitting a new
+  `BadgeIssuerGranted`. The admin address itself may be granted issuer status.
+- **Downstream effects**: once revoked, an issuer's subsequent `BadgeIssued`
+  and `BadgeRevoked` calls fail and emit no event. Indexers must treat the
+  most recent issuer-change event per address as authoritative.
+
+### Badge lifecycle status and paginated queries
+
+Badge lifecycle status is derived from the existing `BadgeIssued` and
+`BadgeRevoked` events plus the badge's `expires_at`; no new event is emitted
+for a status transition caused by expiry. Consumers compute status as
+follows:
+
+- `active`: issued, not revoked, and `expires_at` is greater than the current
+  ledger timestamp.
+- `expired`: issued, not revoked, and `expires_at` is less than or equal to
+  the current ledger timestamp.
+- `revoked`: a matching `BadgeRevoked` event exists for the same `agent_id`
+  and `tag`.
+
+Paginated badge queries are read-only and bounded by a caller-supplied page
+size and an opaque cursor. They emit no events. Querying badges for an agent
+that does not exist fails rather than returning an empty page. A cursor that
+is malformed or refers to a position beyond the end of the result set fails
+rather than silently restarting from the beginning. A page size of zero or
+above the configured maximum fails.
+
+### Delegate permission inspection
+
+Delegate inspection is read-only and emits no events. It returns, for a given
+agent, the list of currently authorized delegates together with each
+delegate's permission bitmask and `valid_until` timestamp, matching the data
+recorded by `DelegateGranted`. Delegates whose `valid_until` is less than or
+equal to the current ledger timestamp are reported as expired and must not be
+treated as authorized. Inspecting delegates for an agent that does not exist
+fails rather than returning an empty list. Inspection is permitted for the
+agent's owner, the delegate itself, and any address permitted by the
+contract's read policy; it never mutates state.
 
 ### Agent metadata schema versions
 

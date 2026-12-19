@@ -10,7 +10,14 @@ import {
   Account,
   rpc,
 } from "@stellar/stellar-sdk";
-import type { Agent, MarcConfig, DelegateInfo } from "./types.js";
+import type {
+  Agent,
+  MarcConfig,
+  DelegateInfo,
+  BadgeRecord,
+  BadgeStatus,
+  IssuerChangeResult,
+} from "./types.js";
 import { BaseClient } from "./baseClient.js";
 import type { Signer } from "./signer.js";
 import { signerPublicKey, toSigner } from "./signer.js";
@@ -75,15 +82,21 @@ export class IdentityClient extends BaseClient {
    * // agentId is e.g. 42n
    * ```
    */
-  async register(owner: Signer, uri: string): Promise<bigint> {
+  async register(owner: Signer, uri: string, contentHash?: string): Promise<bigint> {
     if (!isValidMetadataUri(uri)) {
       throw new Error(`invalid metadata uri: ${uri}`);
     }
-    const op = this.contract.call(
-      "register",
+    if (contentHash !== undefined && !/^[0-9a-fA-F]{64}$/.test(contentHash)) {
+      throw new Error(`invalid metadata content hash: ${contentHash}`);
+    }
+    const args = [
       new Address(signerPublicKey(owner)).toScVal(),
       nativeToScVal(uri, { type: "string" }),
-    );
+    ];
+    if (contentHash !== undefined) {
+      args.push(nativeToScVal(contentHash, { type: "string" }));
+    }
+    const op = this.contract.call("register", ...args);
     return await this.invoke(owner, op, (v) => BigInt(scValToNative(v) as string), "identity");
   }
 
@@ -111,6 +124,7 @@ export class IdentityClient extends BaseClient {
         id: BigInt(native.id),
         owner: native.owner,
         uri: native.uri,
+        contentHash: native.content_hash ?? native.contentHash ?? null,
       } as Agent;
     });
   }
@@ -165,16 +179,27 @@ export class IdentityClient extends BaseClient {
    *
    * @throws {Error} If `uri` fails {@link isValidMetadataUri}.
    */
-  async updateUri(owner: Signer, id: bigint, uri: string): Promise<void> {
+  async updateUri(
+    owner: Signer,
+    id: bigint,
+    uri: string,
+    contentHash?: string,
+  ): Promise<void> {
     if (!isValidMetadataUri(uri)) {
       throw new Error(`invalid metadata uri: ${uri}`);
     }
-    const op = this.contract.call(
-      "update_uri",
+    if (contentHash !== undefined && !/^[0-9a-fA-F]{64}$/.test(contentHash)) {
+      throw new Error(`invalid metadata content hash: ${contentHash}`);
+    }
+    const args = [
       new Address(signerPublicKey(owner)).toScVal(),
       nativeToScVal(id, { type: "u64" }),
       nativeToScVal(uri, { type: "string" }),
-    );
+    ];
+    if (contentHash !== undefined) {
+      args.push(nativeToScVal(contentHash, { type: "string" }));
+    }
+    const op = this.contract.call("update_uri", ...args);
     await this.invoke(owner, op, () => undefined, "identity");
   }
 
@@ -381,10 +406,133 @@ export class IdentityClient extends BaseClient {
   async listBadges(
     agentId: bigint,
     opts: PaginationOptions = {},
-  ): Promise<PageResult<string>> {
+  ): Promise<PageResult<BadgeRecord>> {
     const { cursor, limit } = normalizePagination(opts);
-    const badges = await this.getBadges(agentId);
-    return paginateItems(badges, cursor, limit);
+    const op = this.contract.call(
+      "get_badge_records",
+      nativeToScVal(agentId, { type: "u64" }),
+    );
+    const records = await this.simulate(op, (v) => {
+      const native = scValToNative(v);
+      if (native == null) return [] as BadgeRecord[];
+      return (native as unknown[]).map((b) => {
+        const rec = b as Record<string, unknown>;
+        const rawStatus = rec.status ?? rec.lifecycle_status ?? "active";
+        const status = String(rawStatus).toLowerCase() as BadgeStatus;
+        return {
+          id: String(rec.id ?? rec.badge_id ?? rec.name ?? ""),
+          status,
+          issuedAt: rec.issued_at != null ? BigInt(rec.issued_at as string | number | bigint) : null,
+          expiresAt: rec.expires_at != null ? BigInt(rec.expires_at as string | number | bigint) : null,
+        } as BadgeRecord;
+      });
+    });
+    return paginateItems(records, cursor, limit);
+  }
+
+  // -------------------------------------------------------------------------
+  // #1089 — Capability badge issuer administration
+  // -------------------------------------------------------------------------
+
+  /**
+   * Grant issuer privileges for a capability badge (owner-only, #1089).
+   *
+   * **Authorization:** only the agent owner may grant issuer privileges; the
+   * contract rejects unauthorized callers. The returned result carries the
+   * emitted issuer-change event payload for audit trails.
+   *
+   * @param owner - Agent owner's Signer.
+   * @param agentId - On-chain agent ID.
+   * @param issuer - Stellar address being granted issuer privileges.
+   * @param badgeId - Badge identifier the issuer may issue.
+   * @returns The {@link IssuerChangeResult} describing the applied change.
+   * @throws {Error} If the caller is not the agent owner or the transaction fails.
+   */
+  async grantIssuer(
+    owner: Signer,
+    agentId: bigint,
+    issuer: string,
+    badgeId: string,
+  ): Promise<IssuerChangeResult> {
+    const op = this.contract.call(
+      "grant_issuer",
+      new Address(signerPublicKey(owner)).toScVal(),
+      nativeToScVal(agentId, { type: "u64" }),
+      new Address(issuer).toScVal(),
+      nativeToScVal(badgeId, { type: "string" }),
+    );
+    return await this.invoke(owner, op, (v) => {
+      const native = scValToNative(v);
+      const rec = (native ?? {}) as Record<string, unknown>;
+      return {
+        agentId,
+        issuer,
+        badgeId,
+        action: "grant",
+        active: rec.active != null ? Boolean(rec.active) : true,
+      } as IssuerChangeResult;
+    }, "identity");
+  }
+
+  /**
+   * Revoke issuer privileges for a capability badge (owner-only, #1089).
+   *
+   * **Authorization:** only the agent owner may revoke issuer privileges; the
+   * contract rejects unauthorized callers. The returned result carries the
+   * emitted issuer-change event payload for audit trails.
+   *
+   * @param owner - Agent owner's Signer.
+   * @param agentId - On-chain agent ID.
+   * @param issuer - Stellar address whose issuer privileges are revoked.
+   * @param badgeId - Badge identifier the issuer may no longer issue.
+   * @returns The {@link IssuerChangeResult} describing the applied change.
+   * @throws {Error} If the caller is not the agent owner or the transaction fails.
+   */
+  async revokeIssuer(
+    owner: Signer,
+    agentId: bigint,
+    issuer: string,
+    badgeId: string,
+  ): Promise<IssuerChangeResult> {
+    const op = this.contract.call(
+      "revoke_issuer",
+      new Address(signerPublicKey(owner)).toScVal(),
+      nativeToScVal(agentId, { type: "u64" }),
+      new Address(issuer).toScVal(),
+      nativeToScVal(badgeId, { type: "string" }),
+    );
+    return await this.invoke(owner, op, (v) => {
+      const native = scValToNative(v);
+      const rec = (native ?? {}) as Record<string, unknown>;
+      return {
+        agentId,
+        issuer,
+        badgeId,
+        action: "revoke",
+        active: rec.active != null ? Boolean(rec.active) : false,
+      } as IssuerChangeResult;
+    }, "identity");
+  }
+
+  /**
+   * Check whether `issuer` may issue `badgeId` for `agentId` (#1089).
+   *
+   * **Authorization:** public simulation — no signer is required.
+   *
+   * @returns `true` if the issuer is currently authorized, `false` otherwise.
+   */
+  async isIssuer(agentId: bigint, issuer: string, badgeId: string): Promise<boolean> {
+    const op = this.contract.call(
+      "is_issuer",
+      nativeToScVal(agentId, { type: "u64" }),
+      new Address(issuer).toScVal(),
+      nativeToScVal(badgeId, { type: "string" }),
+    );
+    try {
+      return await this.simulate(op, (v) => Boolean(scValToNative(v)));
+    } catch {
+      return false;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -518,6 +666,22 @@ export class IdentityClient extends BaseClient {
   }
 
   /**
+   * Inspect a delegate's permissions and expiry without mutating state (#1091).
+   *
+   * **Authorization:** public — delegate records are readable by anyone.
+   *
+   * @param agentId - On-chain agent ID.
+   * @param delegateAddress - Stellar address of the delegate to inspect.
+   * @returns The {@link DelegateInfo} record, or `null` if absent or expired.
+   */
+  async inspectDelegate(
+    agentId: bigint,
+    delegateAddress: string,
+  ): Promise<DelegateInfo | null> {
+    return this.getDelegate(agentId, delegateAddress);
+  }
+
+  /**
    * Verify whether `callerAddress` is authorised to act on behalf of `agentId`
    * with `requiredPermission` (#696).
    *
@@ -575,6 +739,15 @@ export class IdentityClient extends BaseClient {
     op: xdr.Operation,
     txLabel: string,
   ): Promise<void> {
+    await this.invokeMultiSigRaw(signer1, signer2, op, txLabel);
+  }
+
+  private async invokeMultiSigRaw(
+    signer1: Signer,
+    signer2: Signer,
+    op: xdr.Operation,
+    txLabel: string,
+  ): Promise<void> {
     const s1 = toSigner(signer1);
     const s2 = toSigner(signer2);
     const account = await this.server.getAccount(signerPublicKey(s1));
@@ -601,5 +774,43 @@ export class IdentityClient extends BaseClient {
       throw new Error(`tx failed: ${detail}`);
     }
     this.cfg.onTx?.(sent.hash, txLabel);
+  }
+
+  /** Submit a transaction signed by two signers and decode its return value. */
+  private async invokeMultiSigWithResult<T>(
+    signer1: Signer,
+    signer2: Signer,
+    op: xdr.Operation,
+    decode: (v: xdr.ScVal) => T,
+    txLabel: string,
+  ): Promise<T> {
+    const s1 = toSigner(signer1);
+    const s2 = toSigner(signer2);
+    const account = await this.server.getAccount(signerPublicKey(s1));
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: this.cfg.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(30)
+      .build();
+    const prepared = await this.server.prepareTransaction(tx);
+    await s1.sign(prepared);
+    await s2.sign(prepared);
+    const sent = await this.server.sendTransaction(prepared);
+    if (sent.status === "ERROR") throw new Error(`submit failed: ${sent.errorResult}`);
+    let getResp = await this.server.getTransaction(sent.hash);
+    while (getResp.status === "NOT_FOUND") {
+      await new Promise((r) => setTimeout(r, 1000));
+      getResp = await this.server.getTransaction(sent.hash);
+    }
+    if (getResp.status !== "SUCCESS") {
+      const failed = getResp as rpc.Api.GetFailedTransactionResponse;
+      const detail = failed.resultXdr?.result()?.switch()?.name ?? getResp.status;
+      throw new Error(`tx failed: ${detail}`);
+    }
+    this.cfg.onTx?.(sent.hash, txLabel);
+    const retval = (getResp as rpc.Api.GetSuccessfulTransactionResponse).returnValue;
+    return decode(retval);
   }
 }

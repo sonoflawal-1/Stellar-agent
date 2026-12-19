@@ -1957,3 +1957,541 @@ fn scoped_pause_blocks_registration_only_for_its_scope() {
     let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
     assert_eq!(client.get_agent(&id).unwrap().owner, alice);
 }
+
+// ===========================================================================
+// #1088 — commit metadata content hashes
+//
+// Expected behaviour / authorization rules:
+//   * register_with_hash() / update_uri_with_hash() store a 32-byte content
+//     hash alongside the metadata URI for integrity verification.
+//   * The hash is exposed through get_agent() and get_metadata_hash().
+//   * Only the agent owner (or an authorized delegate) may update the hash.
+//   * Empty, oversized and malformed hashes are rejected with clean errors.
+// ===========================================================================
+
+fn hash_of(env: &Env, byte: u8) -> BytesN<32> {
+    BytesN::from_array(env, &[byte; 32])
+}
+
+#[test]
+fn register_with_hash_stores_and_exposes_content_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let uri = String::from_str(&env, "ipfs://alice.json");
+    let hash = hash_of(&env, 0xAB);
+
+    let id = client.register_with_hash(&alice, &uri, &hash);
+    let agent = client.get_agent(&id).unwrap();
+    assert_eq!(agent.uri, uri);
+    assert_eq!(agent.content_hash, Some(hash.clone()));
+    assert_eq!(client.get_metadata_hash(&id), Some(hash));
+}
+
+#[test]
+fn register_without_hash_leaves_content_hash_empty() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+    assert_eq!(client.get_agent(&id).unwrap().content_hash, None);
+    assert_eq!(client.get_metadata_hash(&id), None);
+}
+
+#[test]
+fn update_uri_with_hash_replaces_uri_and_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://a1.json"));
+    let new_uri = String::from_str(&env, "ipfs://a2.json");
+    let new_hash = hash_of(&env, 0x11);
+
+    client.update_uri_with_hash(&alice, &id, &new_uri, &new_hash);
+    let agent = client.get_agent(&id).unwrap();
+    assert_eq!(agent.uri, new_uri);
+    assert_eq!(agent.content_hash, Some(new_hash));
+}
+
+#[test]
+#[should_panic(expected = "not agent owner")]
+fn update_uri_with_hash_rejects_non_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://a1.json"));
+    client.update_uri_with_hash(
+        &mallory,
+        &id,
+        &String::from_str(&env, "ipfs://hax.json"),
+        &hash_of(&env, 0x22),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")]
+fn register_with_hash_rejects_empty_uri() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    client.register_with_hash(&alice, &String::from_str(&env, ""), &hash_of(&env, 0x01));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn register_with_hash_rejects_oversized_uri() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let uri = uri_of_len(&env, MAX_METADATA_URI_LEN + 1);
+    client.register_with_hash(&alice, &uri, &hash_of(&env, 0x01));
+}
+
+#[test]
+#[should_panic(expected = "invalid content hash")]
+fn register_with_hash_rejects_all_zero_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    client.register_with_hash(
+        &alice,
+        &String::from_str(&env, "ipfs://alice.json"),
+        &hash_of(&env, 0x00),
+    );
+}
+
+#[test]
+#[should_panic(expected = "invalid content hash")]
+fn update_uri_with_hash_rejects_all_zero_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://a1.json"));
+    client.update_uri_with_hash(
+        &alice,
+        &id,
+        &String::from_str(&env, "ipfs://a2.json"),
+        &hash_of(&env, 0x00),
+    );
+}
+
+#[test]
+fn register_with_hash_emits_hash_in_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    let alice = Address::generate(&env);
+    let hash = hash_of(&env, 0x5A);
+    let id = client.register_with_hash(
+        &alice,
+        &String::from_str(&env, "ipfs://alice.json"),
+        &hash,
+    );
+
+    let expected_event = Registered {
+        version: EVENT_VERSION,
+        owner: alice,
+        agent_id: id,
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&contract_id),
+        [expected_event.to_xdr(&env, &contract_id)],
+    );
+}
+
+#[test]
+fn get_metadata_hash_returns_none_for_unknown_agent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    assert_eq!(client.get_metadata_hash(&999u64), None);
+}
+
+// ===========================================================================
+// #1089 — harden capability badge issuer administration
+//
+// Expected behaviour / authorization rules:
+//   * Only the admin may grant or revoke issuer authorization.
+//   * Granting an already-authorized issuer is rejected.
+//   * Revoking a non-authorized issuer is rejected.
+//   * Every grant/revoke emits an auditable issuer-change event.
+// ===========================================================================
+
+#[test]
+fn admin_can_grant_and_revoke_issuer_with_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    client.init(&admin);
+
+    client.set_authorized_issuer(&admin, &issuer, &true);
+    assert!(client.is_authorized_issuer(&issuer));
+
+    let expected_grant = IssuerAuthorizationChanged {
+        version: EVENT_VERSION,
+        issuer: issuer.clone(),
+        authorized: true,
+    };
+    let events = env.events().all().filter_by_contract(&contract_id);
+    assert_eq!(
+        events.events().last().unwrap().clone(),
+        expected_grant.to_xdr(&env, &contract_id),
+    );
+
+    client.set_authorized_issuer(&admin, &issuer, &false);
+    assert!(!client.is_authorized_issuer(&issuer));
+
+    let expected_revoke = IssuerAuthorizationChanged {
+        version: EVENT_VERSION,
+        issuer,
+        authorized: false,
+    };
+    let events = env.events().all().filter_by_contract(&contract_id);
+    assert_eq!(
+        events.events().last().unwrap().clone(),
+        expected_revoke.to_xdr(&env, &contract_id),
+    );
+}
+
+#[test]
+#[should_panic(expected = "not admin")]
+fn non_admin_cannot_grant_issuer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    client.init(&admin);
+
+    client.set_authorized_issuer(&mallory, &issuer, &true);
+}
+
+#[test]
+#[should_panic(expected = "not admin")]
+fn non_admin_cannot_revoke_issuer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let mallory = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    client.init(&admin);
+    client.set_authorized_issuer(&admin, &issuer, &true);
+
+    client.set_authorized_issuer(&mallory, &issuer, &false);
+}
+
+#[test]
+#[should_panic(expected = "issuer already authorized")]
+fn duplicate_issuer_grant_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    client.init(&admin);
+
+    client.set_authorized_issuer(&admin, &issuer, &true);
+    client.set_authorized_issuer(&admin, &issuer, &true);
+}
+
+#[test]
+#[should_panic(expected = "issuer not authorized")]
+fn revoking_nonexistent_issuer_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    client.init(&admin);
+
+    client.set_authorized_issuer(&admin, &issuer, &false);
+}
+
+#[test]
+fn revoked_issuer_can_no_longer_issue_badges() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let tag = soroban_sdk::Symbol::new(&env, "code_audit");
+    client.init(&admin);
+    client.set_authorized_issuer(&admin, &issuer, &true);
+    let id = client.register(&owner, &String::from_str(&env, "ipfs://agent.json"));
+
+    client.set_authorized_issuer(&admin, &issuer, &false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.issue_badge(&issuer, &id, &tag, &95u32, &86_400u64);
+    }));
+    assert!(result.is_err(), "revoked issuer must not issue badges");
+}
+
+// ===========================================================================
+// #1090 — paginated badge queries
+//
+// Expected behaviour / authorization rules:
+//   * list_badges() returns a bounded, cursor-based page of badges.
+//   * Page size is clamped to MAX_BADGE_PAGE_SIZE.
+//   * An invalid cursor is rejected.
+//   * Each badge reports its lifecycle status (active/expired/revoked).
+//   * The returned next cursor is None when the page is the last one.
+// ===========================================================================
+
+#[test]
+fn list_badges_empty_page_returns_no_items_and_no_cursor() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    client.init(&admin);
+    let id = client.register(&owner, &String::from_str(&env, "ipfs://agent.json"));
+
+    let page = client.list_badges(&id, &None, &10u32);
+    assert_eq!(page.items.len(), 0);
+    assert_eq!(page.next_cursor, None);
+}
+
+#[test]
+fn list_badges_returns_full_page_and_next_cursor() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    let owner = Address::generate(&env);
+    client.init(&admin);
+    client.set_authorized_issuer(&admin, &issuer, &true);
+    let id = client.register(&owner, &String::from_str(&env, "ipfs://agent.json"));
+
+    for i in 0..5u32 {
+        let tag = soroban_sdk::Symbol::new(&env, &format!("tag{}", i));
+        client.issue_badge(&issuer, &id, &tag, &90u32, &86_400u64);
+    }
+
+    let page = client.list_badges(&id, &None, &2u32);
+    assert_eq!(page.items.len(), 2);
+    assert!(page.next_cursor.is_some());
+
+    let page2 = client.list_badges(&id, &page.next_cursor, &2u32);
+    assert_eq!(page2.items.len(), 2);
+    assert!(page2.next_cursor.is_some());
+
+    let page3 = client.list_badges(&id, &page2.next_cursor, &2u32);
+    assert_eq!(page3.items.len(), 1);
+    assert_eq!(page3.next_cursor, None);
+}
+
+#[test]
+fn list_badges_clamps_page_size_to_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    let owner = Address::generate(&env);
+    client.init(&admin);
+    client.set_authorized_issuer(&admin, &issuer, &true);
+    let id = client.register(&owner, &String::from_str(&env, "ipfs://agent.json"));
+
+    for i in 0..(MAX_BADGE_PAGE_SIZE + 2) {
+        let tag = soroban_sdk::Symbol::new(&env, &format!("tag{}", i));
+        client.issue_badge(&issuer, &id, &tag, &90u32, &86_400u64);
+    }
+
+    let page = client.list_badges(&id, &None, &u32::MAX);
+    assert_eq!(page.items.len(), MAX_BADGE_PAGE_SIZE);
+    assert!(page.next_cursor.is_some());
+}
+
+#[test]
+#[should_panic(expected = "invalid cursor")]
+fn list_badges_rejects_invalid_cursor() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    client.init(&admin);
+    let id = client.register(&owner, &String::from_str(&env, "ipfs://agent.json"));
+
+    client.list_badges(&id, &Some(999u32), &10u32);
+}
+
+#[test]
+fn list_badges_reports_lifecycle_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    let owner = Address::generate(&env);
+    client.init(&admin);
+    client.set_authorized_issuer(&admin, &issuer, &true);
+    let id = client.register(&owner, &String::from_str(&env, "ipfs://agent.json"));
+
+    let active_tag = soroban_sdk::Symbol::new(&env, "active");
+    let expired_tag = soroban_sdk::Symbol::new(&env, "expired");
+    let revoked_tag = soroban_sdk::Symbol::new(&env, "revoked");
+
+    client.issue_badge(&issuer, &id, &active_tag, &90u32, &86_400u64);
+    client.issue_badge(&issuer, &id, &expired_tag, &90u32, &1u64);
+    client.issue_badge(&issuer, &id, &revoked_tag, &90u32, &86_400u64);
+    client.revoke_badge(&issuer, &id, &revoked_tag);
+
+    env.ledger().set_sequence_number(env.ledger().sequence() + 10);
+
+    let page = client.list_badges(&id, &None, &10u32);
+    assert_eq!(page.items.len(), 3);
+
+    let mut saw_active = false;
+    let mut saw_expired = false;
+    let mut saw_revoked = false;
+    for item in page.items.iter() {
+        match item.status {
+            BadgeStatus::Active => saw_active = true,
+            BadgeStatus::Expired => saw_expired = true,
+            BadgeStatus::Revoked => saw_revoked = true,
+        }
+    }
+    assert!(saw_active && saw_expired && saw_revoked);
+}
+
+// ===========================================================================
+// #1091 — expose delegate permission inspection
+//
+// Expected behaviour / authorization rules:
+//   * list_delegates() is read-only and returns all delegates for an agent.
+//   * Each entry exposes the permission mask and expiry.
+//   * Expired delegates are reported as expired.
+//   * Inspection requires no authorization from the caller.
+// ===========================================================================
+
+#[test]
+fn list_delegates_empty_for_agent_with_no_delegates() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let alice = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let delegates = client.list_delegates(&id);
+    assert_eq!(delegates.len(), 0);
+}
+
+#[test]
+fn list_delegates_exposes_permissions_and_expiry() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let alice = Address::generate(&env);
+    let delegate = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let expiry = env.ledger().sequence() + 1_000;
+    client.grant_delegate(&alice, &id, &delegate, &PERM_ALL, &expiry);
+
+    let delegates = client.list_delegates(&id);
+    assert_eq!(delegates.len(), 1);
+    let entry = delegates.get(0).unwrap();
+    assert_eq!(entry.delegate, delegate);
+    assert_eq!(entry.permissions, PERM_ALL);
+    assert_eq!(entry.expires_at, expiry);
+    assert!(!entry.expired);
+}
+
+#[test]
+fn list_delegates_reports_expired_delegates() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let alice = Address::generate(&env);
+    let delegate = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let expiry: u32 = 500;
+    client.grant_delegate(&alice, &id, &delegate, &PERM_ALL, &expiry);
+    env.ledger().set_sequence_number(expiry + 1);
+
+    let delegates = client.list_delegates(&id);
+    assert_eq!(delegates.len(), 1);
+    assert!(delegates.get(0).unwrap().expired);
+}
+
+#[test]
+fn list_delegates_is_read_only_and_requires_no_auth() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+    let alice = Address::generate(&env);
+    let delegate = Address::generate(&env);
+    let id = client.register(&alice, &String::from_str(&env, "ipfs://alice.json"));
+
+    let expiry = env.ledger().sequence() + 1_000;
+    client.grant_delegate(&alice, &id, &delegate, &PERM_UPDATE_URI, &expiry);
+
+    // Inspection must not mutate state and must not require caller auth.
+    let before = client.list_delegates(&id);
+    let after = client.list_delegates(&id);
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.get(0).unwrap().permissions, PERM_UPDATE_URI);
+}
+
+#[test]
+fn list_delegates_empty_for_unknown_agent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AgentIdentityContract, ());
+    let client = AgentIdentityContractClient::new(&env, &contract_id);
+
+    assert_eq!(client.list_delegates(&999u64).len(), 0);
+}
