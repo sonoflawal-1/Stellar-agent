@@ -7,6 +7,12 @@ use soroban_sdk::{
 const MAX_METADATA_URI_LEN: u32 = 256; // prevents storage-griefing via oversized URI (#320)
 const EVENT_VERSION: u32 = 2;
 
+/// Layout version of `UriUpdated`, which gained `revision` in v3. (#1087)
+pub const URI_UPDATED_EVENT_VERSION: u32 = 3;
+
+/// Maximum number of revisions returned by `list_metadata_revisions`. (#1087)
+pub const MAX_REVISION_PAGE_SIZE: u32 = 50;
+
 /// Maximum number of agents returned in a single `list_agents` call.
 const MAX_AGENT_PAGE_SIZE: u32 = 50;
 
@@ -71,6 +77,8 @@ pub enum Error {
     InvalidPageSize = 19,
     /// The supplied badge query cursor is malformed or out of range. (#1090)
     InvalidCursor = 20,
+    /// The agent's metadata revision counter is exhausted. (#1087)
+    RevisionOverflow = 21,
 }
 
 /// Length in bytes of a metadata content hash (SHA-256). (#1088)
@@ -128,7 +136,10 @@ pub const MAX_RECOVERY_DELAY: u64 = 30 * 24 * 60 * 60;
 /// Pause scope: agent registration. (#1095)
 pub const PAUSE_SCOPE_REGISTER: Symbol = Symbol::short("register");
 /// Pause scope: metadata URI updates. (#1095)
-pub const PAUSE_SCOPE_UPDATE_URI: Symbol = Symbol::short("update_uri");
+///
+/// A string rather than a `Symbol` because the name exceeds the 9-character
+/// limit for compile-time symbols.
+pub const PAUSE_SCOPE_UPDATE_URI: &str = "update_uri";
 /// Pause scope: ownership transfers. (#1095)
 pub const PAUSE_SCOPE_TRANSFER: Symbol = Symbol::short("transfer");
 /// Pause scope: delegate management. (#1095)
@@ -148,7 +159,22 @@ pub struct Agent {
     /// Explicit metadata schema version for this agent record. (#1093)
     pub schema_version: u32,
     /// Optional 32-byte content hash of the metadata referenced by `uri`. (#1088)
-    pub content_hash: Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
+    pub content_hash: Option<soroban_sdk::BytesN<32>>,
+}
+
+/// An immutable snapshot of an agent's metadata at one revision. (#1087)
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct MetadataRevision {
+    /// 1-based, strictly increasing per agent.
+    pub revision: u32,
+    pub uri: String,
+    pub schema_version: u32,
+    pub content_hash: Option<soroban_sdk::BytesN<32>>,
+    /// The owner that authorized this revision.
+    pub updated_by: Address,
+    /// Ledger timestamp (seconds) at which the revision was recorded.
+    pub updated_at: u64,
 }
 
 /// A pending delayed owner-key recovery request. (#1092)
@@ -248,6 +274,10 @@ enum DataKey {
     BadgeIndex(u64),
     /// #1090 — total number of badge index entries ever appended.
     BadgeIndexLen,
+    /// #1087 — latest metadata revision number recorded for an agent.
+    MetadataRevisionCount(u64),
+    /// #1087 — metadata snapshot: (agent_id, revision).
+    MetadataRevision(u64, u32),
 }
 
 // --- Events ---
@@ -270,8 +300,10 @@ pub struct UriUpdated {
     #[topic]
     pub owner: Address,
     pub agent_id: u64,
+    /// Metadata revision created by this update. (#1087)
+    pub revision: u32,
     /// Content hash of the new metadata, if supplied. (#1088)
-    pub content_hash: Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
+    pub content_hash: Option<soroban_sdk::BytesN<32>>,
 }
 
 /// Emitted when an agent is removed from the registry.
@@ -477,7 +509,7 @@ fn validate_schema_version(env: &Env, schema_version: u32) {
 /// check for future variable-length encodings.
 fn validate_content_hash(
     env: &Env,
-    hash: &Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
+    hash: &Option<soroban_sdk::BytesN<32>>,
 ) {
     if let Some(h) = hash {
         if h.len() != CONTENT_HASH_LEN {
@@ -486,10 +518,42 @@ fn validate_content_hash(
     }
 }
 
+/// Append the agent's current metadata to its revision history and return the
+/// new revision number. (#1087)
+///
+/// Callers must already have authorized `agent.owner`. Each revision has its
+/// own storage entry, so the cost of an update does not grow with history.
+fn record_metadata_revision(env: &Env, agent: &Agent) -> u32 {
+    let storage = env.storage().persistent();
+    let count_key = DataKey::MetadataRevisionCount(agent.id);
+    let revision = storage
+        .get::<_, u32>(&count_key)
+        .unwrap_or(0)
+        .checked_add(1)
+        .unwrap_or_else(|| panic_with_error!(env, Error::RevisionOverflow));
+
+    let revision_key = DataKey::MetadataRevision(agent.id, revision);
+    storage.set(
+        &revision_key,
+        &MetadataRevision {
+            revision,
+            uri: agent.uri.clone(),
+            schema_version: agent.schema_version,
+            content_hash: agent.content_hash.clone(),
+            updated_by: agent.owner.clone(),
+            updated_at: env.ledger().timestamp(),
+        },
+    );
+    storage.extend_ttl(&revision_key, LEDGER_THRESHOLD, LEDGER_BUMP);
+    storage.set(&count_key, &revision);
+    storage.extend_ttl(&count_key, LEDGER_THRESHOLD, LEDGER_BUMP);
+    revision
+}
+
 /// Return whether the given scope is a known pausable subsystem. (#1095)
-fn is_known_pause_scope(scope: &Symbol) -> bool {
+fn is_known_pause_scope(env: &Env, scope: &Symbol) -> bool {
     *scope == PAUSE_SCOPE_REGISTER
-        || *scope == PAUSE_SCOPE_UPDATE_URI
+        || *scope == Symbol::new(env, PAUSE_SCOPE_UPDATE_URI)
         || *scope == PAUSE_SCOPE_TRANSFER
         || *scope == PAUSE_SCOPE_DELEGATE
         || *scope == PAUSE_SCOPE_BADGE
@@ -581,6 +645,7 @@ impl AgentIdentityContract {
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::Agent(next), LEDGER_THRESHOLD, LEDGER_BUMP);
+        record_metadata_revision(&env, &agent);
         env.storage()
             .persistent()
             .set(&DataKey::OwnerToId(owner.clone()), &next);
@@ -616,36 +681,11 @@ impl AgentIdentityContract {
     ///
     /// The `new_uri` is validated via `validate_uri`: empty, oversized, or
     /// malformed (non-UTF-8) inputs are rejected with a clean contract error.
+    ///
+    /// Equivalent to `update_uri_with_hash` with no hash: any previously stored
+    /// content hash is cleared and a new metadata revision is recorded.
     pub fn update_uri(env: Env, caller: Address, id: u64, new_uri: String) {
-        caller.require_auth();
-
-        validate_uri(&env, &new_uri);
-        validate_schema_version(&env, METADATA_SCHEMA_VERSION);
-        validate_content_hash(&env, &None);
-
-        let mut agent: Agent = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Agent(id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::AgentNotFound));
-        if agent.owner != caller {
-            panic!("not agent owner");
-        }
-        agent.uri = new_uri;
-        agent.schema_version = METADATA_SCHEMA_VERSION;
-        agent.content_hash = None;
-        env.storage().persistent().set(&DataKey::Agent(id), &agent);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Agent(id), LEDGER_THRESHOLD, LEDGER_BUMP);
-
-        UriUpdated {
-            version: EVENT_VERSION,
-            owner: caller,
-            agent_id: id,
-            content_hash: None,
-        }
-        .publish(&env);
+        Self::update_uri_with_hash(env, caller, id, new_uri, None);
     }
 
     /// Update the metadata URI of an agent together with a content hash.
@@ -658,12 +698,15 @@ impl AgentIdentityContract {
     /// `None` clears any previously stored hash. The hash is persisted on the
     /// agent record, exposed via `get_content_hash`, and included in the
     /// emitted `UriUpdated` event.
+    ///
+    /// Every successful call records a new metadata revision (#1087), even if
+    /// the URI and hash are unchanged. A failed call records nothing.
     pub fn update_uri_with_hash(
         env: Env,
         caller: Address,
         id: u64,
         new_uri: String,
-        content_hash: Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>>,
+        content_hash: Option<soroban_sdk::BytesN<32>>,
     ) {
         caller.require_auth();
 
@@ -686,11 +729,13 @@ impl AgentIdentityContract {
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::Agent(id), LEDGER_THRESHOLD, LEDGER_BUMP);
+        let revision = record_metadata_revision(&env, &agent);
 
         UriUpdated {
-            version: EVENT_VERSION,
+            version: URI_UPDATED_EVENT_VERSION,
             owner: caller,
             agent_id: id,
+            revision,
             content_hash,
         }
         .publish(&env);
@@ -703,9 +748,56 @@ impl AgentIdentityContract {
     pub fn get_content_hash(
         env: Env,
         id: u64,
-    ) -> Option<soroban_sdk::BytesN<CONTENT_HASH_LEN>> {
+    ) -> Option<soroban_sdk::BytesN<32>> {
         let agent: Option<Agent> = env.storage().persistent().get(&DataKey::Agent(id));
         agent.and_then(|a| a.content_hash)
+    }
+
+    /// Return the latest metadata revision number for an agent. (#1087)
+    ///
+    /// Read-only: no authorization is required. Returns `0` if no revision has
+    /// been recorded, which includes agents that were never registered.
+    pub fn metadata_revision(env: Env, id: u64) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MetadataRevisionCount(id))
+            .unwrap_or(0)
+    }
+
+    /// Return the metadata snapshot recorded at `revision`, if any. (#1087)
+    ///
+    /// Read-only: no authorization is required. History outlives
+    /// `deregister`, so this may return a snapshot for a removed agent.
+    pub fn get_metadata_revision(env: Env, id: u64, revision: u32) -> Option<MetadataRevision> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MetadataRevision(id, revision))
+    }
+
+    /// Return a page of metadata revisions in ascending order. (#1087)
+    ///
+    /// Read-only: no authorization is required. Starts at `start_revision`
+    /// (`0` is treated as `1`); a start past the latest revision yields an
+    /// empty page. `limit` must be in `1..=MAX_REVISION_PAGE_SIZE` or
+    /// `Error::InvalidPageSize` is raised.
+    pub fn list_metadata_revisions(
+        env: Env,
+        id: u64,
+        start_revision: u32,
+        limit: u32,
+    ) -> Vec<MetadataRevision> {
+        if limit == 0 || limit > MAX_REVISION_PAGE_SIZE {
+            panic_with_error!(&env, Error::InvalidPageSize);
+        }
+        let start = start_revision.max(1);
+        let end = Self::metadata_revision(env.clone(), id).min(start.saturating_add(limit - 1));
+        let mut out = Vec::new(&env);
+        for revision in start..=end {
+            if let Some(record) = Self::get_metadata_revision(env.clone(), id, revision) {
+                out.push_back(record);
+            }
+        }
+        out
     }
 
     /// Remove an agent from the registry. Caller must be the current owner.
@@ -713,6 +805,9 @@ impl AgentIdentityContract {
     ///
     /// Any capability badges associated with the agent are archived (removed)
     /// so that stale credentials cannot outlive the agent they attest to.
+    ///
+    /// Metadata history is retained (#1087): ids are never reused, so it stays
+    /// unambiguous, and deleting it would make this call's cost unbounded.
     pub fn deregister(env: Env, caller: Address, id: u64) {
         caller.require_auth();
         let agent: Agent = env
@@ -1623,7 +1718,7 @@ impl AgentIdentityContract {
         if admin != current_admin {
             panic!("not admin");
         }
-        if !is_known_pause_scope(&scope) {
+        if !is_known_pause_scope(&env, &scope) {
             panic_with_error!(&env, Error::UnknownPauseScope);
         }
         env.storage()
@@ -1644,7 +1739,7 @@ impl AgentIdentityContract {
     /// Read-only: no authorization is required. Unknown scopes are rejected
     /// with `Error::UnknownPauseScope`.
     pub fn is_paused(env: Env, scope: Symbol) -> bool {
-        if !is_known_pause_scope(&scope) {
+        if !is_known_pause_scope(&env, &scope) {
             panic_with_error!(&env, Error::UnknownPauseScope);
         }
         env.storage()
@@ -1661,7 +1756,7 @@ impl AgentIdentityContract {
     pub fn pause_status(env: Env) -> Vec<(Symbol, bool)> {
         let scopes = [
             PAUSE_SCOPE_REGISTER,
-            PAUSE_SCOPE_UPDATE_URI,
+            Symbol::new(&env, PAUSE_SCOPE_UPDATE_URI),
             PAUSE_SCOPE_TRANSFER,
             PAUSE_SCOPE_DELEGATE,
             PAUSE_SCOPE_BADGE,
