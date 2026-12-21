@@ -281,7 +281,10 @@ await commerce.complete(evaluatorKeypair, jobId);
 
 ### `cancel(keypair, jobId)`
 
-Client cancels a funded job. Full refund, only works from `Funded` state.
+Client cancels a funded job. Full refund, only works from `Funded` state and
+only before the provider's first submission. After that the call fails with
+`InvalidStatus`; see
+[Cancellation and Provider Protection](architecture.md#cancellation-and-provider-protection).
 
 ```typescript
 await commerce.cancel(clientKeypair, jobId);

@@ -1,0 +1,10 @@
+{
+  "checkCss": true,
+  "checkFragments": true,
+  "timeout": 20000,
+  "retry": true,
+  "retryErrors": true,
+  "retryErrorsCount": 2,
+  "statusCodes": { "403": "warn", "429": "warn", "5xx": "warn" },
+  "skip": ["^http://localhost:3001/app$", "^https://marc-stellar\\.vercel\\.app/"]
+}

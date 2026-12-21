@@ -1,0 +1,73 @@
+name: Landing site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "landing/**"
+      - ".github/workflows/landing.yml"
+  pull_request:
+    paths:
+      - "landing/**"
+      - ".github/workflows/landing.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: landing-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: landing
+
+# Tools are installed in RUNNER_TEMP, outside the repo, so these checks don't
+# depend on the root npm workspace. Bump the pinned versions here.
+jobs:
+  links-and-sitemap:
+    name: Sitemap and links
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unit tests and sitemap.xml validation
+        run: node --test i18n.test.js consent-banner.test.js sitemap.test.js
+      - name: Install linkinator
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --prefix tools --no-audit --no-fund linkinator@8.1.0
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check links
+        run: |
+          node server.js &
+          curl --silent --fail --output /dev/null --retry 10 --retry-delay 1 --retry-connrefused http://localhost:3001/
+          linkinator http://localhost:3001/ http://localhost:3001/404.html --config linkinator.config.json
+
+  lighthouse:
+    name: Lighthouse budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Lighthouse CI
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --prefix tools --no-audit --no-fund @lhci/cli@0.18.0
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Enforce Lighthouse budgets
+        run: lhci autorun
+      - name: Upload Lighthouse reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-reports
+          path: landing/.lighthouseci/
+          include-hidden-files: true
+          if-no-files-found: warn
