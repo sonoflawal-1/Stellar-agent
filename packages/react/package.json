@@ -66,11 +66,12 @@
     }
   },
   "dependencies": {
-    "marc-stellar-sdk": "workspace:*"
+    "marc-stellar-sdk": "file:../../sdk"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.16.0",
     "@size-limit/preset-small-lib": "^11.1.0",
+    "@storybook/addon-a11y": "^8.0.0",
     "@storybook/addon-actions": "^8.0.0",
     "@storybook/addon-controls": "^8.0.0",
     "@storybook/addon-docs": "^8.0.0",
@@ -79,12 +80,14 @@
     "@storybook/blocks": "^8.0.0",
     "@storybook/react": "^8.0.0",
     "@storybook/react-vite": "^8.0.0",
+    "@storybook/test": "^8.0.0",
     "@tanstack/react-query": "^5.0.0",
     "@testing-library/jest-dom": "^6.4.0",
     "@testing-library/react": "^16.0.0",
     "@types/jest-axe": "^3.5.9",
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.0",
     "@vitest/coverage-v8": "^1.6.0",
     "jest-axe": "^8.0.0",
     "jsdom": "^24.0.0",

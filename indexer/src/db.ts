@@ -2,17 +2,22 @@ import Database from "better-sqlite3";
 import path from "node:path";
 import fs from "node:fs";
 import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
+import { recordDbOperation } from "./metrics.js";
 
 const tracer = trace.getTracer("marc-indexer-db");
 
 /**
- * Run `fn` inside an OpenTelemetry span.  Tracing is a no-op unless an SDK
+ * Run `fn` inside an OpenTelemetry span and record its duration in the
+ * `indexer_db_operation_duration_seconds` metric.  Tracing is a no-op unless an SDK
  * tracer provider has been registered, so this is safe in tests.
  */
 function withSpan<T>(name: string, fn: (span: Span) => T): T {
   return tracer.startActiveSpan(name, (span) => {
+    const startedAt = performance.now();
+    let status: "ok" | "error" = "error";
     try {
       const result = fn(span);
+      status = "ok";
       span.setStatus({ code: SpanStatusCode.OK });
       return result;
     } catch (err) {
@@ -23,6 +28,7 @@ function withSpan<T>(name: string, fn: (span: Span) => T): T {
       });
       throw err;
     } finally {
+      recordDbOperation(name, status, (performance.now() - startedAt) / 1000);
       span.end();
     }
   });
@@ -548,10 +554,14 @@ export class EventStore {
     // taking the write lock before the transaction body runs.
     this.db.pragma("busy_timeout = 5000");
 
-    for (let i = 0; i < events.length; i += INSERT_BATCH_SIZE) {
-      const chunk = events.slice(i, i + INSERT_BATCH_SIZE);
-      run.immediate(chunk);
-    }
+    withSpan("db.events.insertBatch", (span) => {
+      span.setAttribute("db.system", "sqlite");
+      span.setAttribute("db.rows.count", events.length);
+      for (let i = 0; i < events.length; i += INSERT_BATCH_SIZE) {
+        const chunk = events.slice(i, i + INSERT_BATCH_SIZE);
+        run.immediate(chunk);
+      }
+    });
 
     if (this.emitHook) {
       for (const row of events) {

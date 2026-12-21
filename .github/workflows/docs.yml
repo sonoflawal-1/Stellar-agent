@@ -102,6 +102,10 @@ jobs:
           path: docs/gas.md
           if-no-files-found: error
 
+  build-storybook:
+    name: Build Storybook (React components)
+    uses: ./.github/workflows/storybook.yml
+
   merge-and-deploy:
     name: Merge docs and deploy to GitHub Pages
     runs-on: ubuntu-latest
@@ -109,6 +113,7 @@ jobs:
       - build-typedoc
       - build-rustdoc
       - build-gas-docs
+      - build-storybook
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -300,6 +305,10 @@ jobs:
                   <h2>Gas Baselines</h2>
                   <span>Per-entrypoint gas and resource baselines.</span>
                 </a>
+                <a class="card" href="storybook/">
+                  <h2>React Components</h2>
+                  <span>Interactive Storybook for the React component library.</span>
+                </a>
                 <a class="card" href="search/">
                   <h2>Search</h2>
                   <span>Combined search index across all documentation.</span>
@@ -393,6 +402,14 @@ jobs:
 
           # Prevent Jekyll processing on GitHub Pages.
           touch site/.nojekyll
+
+      # Downloaded after the merge step so the shared nav header is not injected
+      # into Storybook's own HTML (index.html and the preview iframe).
+      - name: Download Storybook artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: storybook-static
+          path: site/storybook
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -183,6 +183,48 @@ satisfying the acceptance criterion. Measurements were taken with the OTLP HTTP 
 pointed at a local collector; network latency to a remote collector is not included in these
 figures.
 
+## Indexer metrics (`/metrics`)
+
+The indexer serves Prometheus metrics at `GET /metrics` on its HTTP API port. The API only
+runs when `apiPort` is set, and it binds to `127.0.0.1` unless `apiHost` is set, so set both
+if Prometheus runs on another host.
+
+If `METRICS_BEARER_TOKEN` is set, requests must send `Authorization: Bearer <token>`.
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `indexer_last_processed_ledger` | gauge | | Last ledger persisted by the indexer. |
+| `indexer_chain_tip_ledger` | gauge | | Latest ledger reported by Soroban RPC at the last poll. |
+| `indexer_lag_ledgers` | gauge | | Chain tip minus last processed ledger, as of the last poll. One ledger is about 5 seconds. |
+| `indexer_last_successful_poll_timestamp_seconds` | gauge | | Unix time of the last poll that completed without an RPC or database error. |
+| `stellar_events_ingested_total` | counter | `event_type` | Events persisted. Types the indexer does not know are counted as `other`. |
+| `indexer_webhook_deliveries_total` | counter | `result`: `success`, `failure` | Webhook deliveries by final result. A delivery that is retried counts once. |
+| `indexer_db_operation_duration_seconds` | histogram | `operation`, `status`: `ok`, `error` | Duration of instrumented SQLite operations. |
+
+Two things to know when writing alerts:
+
+- **Lag alone does not catch every stall.** The ledger gauges are updated by the poll loop, so
+  they freeze if the loop hangs or RPC is down. Alert on
+  `time() - indexer_last_successful_poll_timestamp_seconds` as well.
+- **Unknown values are not exposed as `0`.** The four gauges are absent until they have a real
+  value, so a new indexer does not look fully caught up.
+
+Example scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: marc-indexer
+    authorization:
+      credentials: <METRICS_BEARER_TOKEN> # omit this block if no token is set
+    static_configs:
+      - targets: ["indexer:8080"]
+```
+
+Example alert rules are in [`alerts/indexer.rules.yml`](alerts/indexer.rules.yml). They cover a
+stalled or unreachable indexer, high lag, webhook failures and slow database operations. Tune
+the thresholds for your deployment, and check changes with
+`promtool check rules docs/alerts/indexer.rules.yml`.
+
 ## Dashboard readiness (`/readyz`)
 
 `/health` and `/healthz` are shallow liveness probes: they return `200` as long as the

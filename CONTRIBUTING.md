@@ -448,7 +448,8 @@ npm install <package> --workspace ./sdk
 ### Protected Paths & CODEOWNERS
 
 Changes to contract code and deployment metadata always require review from a
-code owner. The `.github/CODEOWNERS` file assigns owners to these paths:
+code owner. The `.github/CODEOWNERS` file assigns an owner to every top-level
+directory, so reviewers are requested automatically; these paths are protected:
 
 - `contracts/` — Soroban contract sources, tests, and build configuration
 - `deployments/` — deployment metadata (network IDs, contract addresses, manifests)
@@ -478,7 +479,10 @@ protection rule, and re-verify after any repository ownership change:
       administrators as well.
 
 Keep `.github/CODEOWNERS` in sync with the team: when ownership changes, update
-the file in the same pull request as the change that requires it.
+the file in the same pull request as the change that requires it. When adding a
+top-level directory, add an entry for it. Owners need write access to the repo;
+check for unknown owners and syntax errors with
+`gh api 'repos/{owner}/{repo}/codeowners/errors?ref=<branch>'`.
 
 ---
 
