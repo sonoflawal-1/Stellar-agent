@@ -114,6 +114,7 @@ If anything in this file contradicts those docs, those docs win.
 | 2026-10-19 | Bound dashboard job listing requests                                          | ✅      | `/api/jobs` now defaults to page 1 with a 24-job limit and reads only the corresponding job-id range from RPC; explicit `page`/`limit` requests remain available. The dashboard normalizes paged responses and exposes newer/older controls on its jobs view. |
 | 2026-10-19 | Add economic property tests for commerce escrow                                | ✅      | Added proptest-generated sequences covering funded cancellation, submitted cancellation, completion, and dispute resolution, checking exact provider/treasury payouts and conservation of escrowed funds. Also completed a truncated zero-fee regression test that previously left the contract test module syntactically incomplete. |
 | 2026-10-22 | #762: virtualized history feed                                                | ✅      | Added `dashboard/public/virtual-window.js` (pure windowing maths + 5 Node tests) and a rAF-throttled `createVirtualList` renderer. History feeds over 60 events now render only the visible window with fixed-height rows and overscan; normal rendering is kept for short feeds. Jobs stay server-paginated at 24/page. Also repaired a pre-existing `app.js` syntax break on `main`: the first half of `matchAgent` had been replaced by a duplicate `renderAgents` stub, leaving duplicate `filtered` declarations. |
+| 2026-12-21 | #913: per-area CODEOWNERS | ✅ | Every tracked top-level directory now has an entry owned by `@sonoflawal`. Replaced `@stellar/owners`, which GitHub reported as an unknown owner on every line, so no reviews were being requested. |
 
 ## Gotchas learned (append after each surprise)
 
@@ -155,6 +156,7 @@ If anything in this file contradicts those docs, those docs win.
 - The commerce contract test module can use std-backed test dependencies such as `proptest` by declaring `extern crate std;` in the test module; the contract library itself remains `#![no_std]`.
 - `contracts/fuzz` has its own Cargo workspace for `cargo-fuzz`; it must not also be listed as a member of the root workspace, or Cargo reports multiple workspace roots.
 - When using `stellar contract build --optimize` (CLI 25.x), the WASM is written in-place with the optimized hash embedded — older scripts that expect a `.optimized.wasm` suffix must be rewritten, as was done in Phases 1.5 and 2.7. Closes #933
+- GitHub silently ignores CODEOWNERS lines whose owner lacks write access or does not exist (teams must belong to the repo's own org). Check with `gh api 'repos/{owner}/{repo}/codeowners/errors?ref=<branch>'`.
 
 ## Open risks / things to verify during implementation
 
