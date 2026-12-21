@@ -40,6 +40,7 @@ dashboard/audit.jsonl*
 # Build outputs
 build/
 out/
+storybook-static/
 .next/
 
 # Mutation testing results
@@ -49,6 +50,7 @@ mutation-results-*/
 **/__snapshots__/
 **/*.snap
 coverage/
+.lighthouseci/
 .nyc_output/
 *.lcov
 

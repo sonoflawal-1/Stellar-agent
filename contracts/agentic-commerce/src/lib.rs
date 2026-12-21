@@ -129,7 +129,7 @@ pub enum JobStatus {
     /// 5 — job was cancelled by the client or timed out; budget refunded.
     Cancelled,
     /// 6 — client has opened a dispute on the submitted deliverable (#22).
-    /// Evaluator must still call complete() or client can call cancel() to resolve.
+    /// The client can no longer `cancel()`; the evaluator resolves via `complete()`.
     Disputed,
 }
 
@@ -2245,10 +2245,17 @@ impl AgenticCommerceContract {
     /// Refunds `budget - released` so it correctly handles any future partial-settlement
     /// extensions without over-refunding.
     ///
-    /// #22 — also allowed in Submitted state, giving the client recourse when
-    /// a provider submits garbage. In that case the client loses nothing but
-    /// the gas since the full escrow is returned. For a structured dispute
-    /// workflow use `dispute()` instead.
+    /// Provider protection: only allowed before the provider's first submission.
+    /// Once work is delivered the client cannot reclaim the escrow unilaterally:
+    /// - `Submitted`: the evaluator calls `complete()` / `request_revision()`, or
+    ///   the provider calls `claim_expired()` after the timeout (single-evaluator
+    ///   jobs). A client who rejects the work calls `dispute()`.
+    /// - `Disputed`: the evaluator resolves via `complete()`.
+    /// - `Funded` with a revision pending: work was already delivered, so this is
+    ///   rejected too. Otherwise a client who is also the evaluator could call
+    ///   `request_revision()` and then `cancel()`.
+    ///
+    /// Panics with `Error::InvalidStatus` in all of these cases.
     pub fn cancel(env: Env, caller: Address, id: u64) {
         Self::require_not_paused(&env); // #29
         caller.require_auth();
@@ -2260,8 +2267,13 @@ impl AgenticCommerceContract {
         if caller != job.client {
             panic_with_error!(&env, Error::NotClient);
         }
-        // #22 — allow cancel from Funded, Submitted, or Disputed.
-        if job.status != JobStatus::Funded && job.status != JobStatus::Submitted && job.status != JobStatus::Disputed {
+        if job.status != JobStatus::Funded {
+            panic_with_error!(&env, Error::InvalidStatus);
+        }
+        // `request_revision()` returns a delivered job to `Funded`.
+        let revision: Option<RevisionState> =
+            env.storage().persistent().get(&DataKey::RevisionState(id));
+        if revision.is_some_and(|r| r.pending) {
             panic_with_error!(&env, Error::InvalidStatus);
         }
         // Refund only the net (unreleased) portion of the budget so the
@@ -2298,8 +2310,8 @@ impl AgenticCommerceContract {
     /// This entry point is a lightweight on-chain signal: it transitions the
     /// job to `Disputed` state and emits a `JobDisputed` event so off-chain
     /// evaluators/arbiters can detect and act on it.  The actual resolution
-    /// happens through the normal `complete()` / `cancel()` flow once the
-    /// evaluator has reviewed the deliverable and the dispute.
+    /// happens through the evaluator's `complete()` once they have reviewed the
+    /// deliverable and the dispute; the client cannot `cancel()` a disputed job.
     ///
     /// Only the client may open a dispute, and only while the job is in the
     /// `Submitted` state.
@@ -2447,6 +2459,11 @@ impl AgenticCommerceContract {
     }
 
     /// Admin-only: remove a token from the approved whitelist.
+    ///
+    /// The whitelist gates new escrow only. Jobs already funded in `token` keep
+    /// their full lifecycle: settlement and refund entry points use the token
+    /// stored on the job and must never consult the whitelist, otherwise
+    /// removing a token would strand the escrow held in it.
     pub fn remove_token(env: Env, admin: Address, token: Address) {
         admin.require_auth();
         let current_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();

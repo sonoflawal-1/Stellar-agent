@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "node server.js",
     "build": "echo 'Landing page is static HTML. No build step needed.'",
-    "test": "node --test i18n.test.js consent-banner.test.js"
+    "test": "node --test i18n.test.js consent-banner.test.js sitemap.test.js"
   },
   "keywords": [
     "stellar",
