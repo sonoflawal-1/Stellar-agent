@@ -81,6 +81,25 @@ for that token, and are decremented on every release, refund, and settlement
 path by exactly the amount leaving escrow. A token with no outstanding escrow
 reports zero.
 
+## Token allowlist and removal
+
+The allowlist managed by `add_token` / `remove_token` controls which tokens can
+enter escrow. It does not affect settlement. After `remove_token`:
+
+- `create_job`, `batch_create_jobs`, and the multi-evaluator variants reject the
+  token with `UnsupportedToken`, as does `fund_job_with_swap`.
+- Jobs already funded in the token are unaffected. `submit`, `dispute`,
+  `complete`, `approve_job`, `cancel`, `claim_refund`, `claim_expired`, and the
+  milestone approval and cancellation calls use the token stored on the job and
+  pay out or refund in full.
+
+An empty allowlist means "no restriction", so removing the last listed token
+re-opens creation to every token. To retire a token, keep at least one other
+token listed. `create_milestone_job` does not currently check the allowlist.
+
+`contracts/agentic-commerce/tests/token_removal.rs` covers settlement after
+removal. Any new settlement path must not read the allowlist.
+
 ## Payment-channel state transitions
 
 Payment channels follow a strict state machine. Each channel tracks a nonce

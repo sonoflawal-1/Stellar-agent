@@ -2447,6 +2447,11 @@ impl AgenticCommerceContract {
     }
 
     /// Admin-only: remove a token from the approved whitelist.
+    ///
+    /// The whitelist gates new escrow only. Jobs already funded in `token` keep
+    /// their full lifecycle: settlement and refund entry points use the token
+    /// stored on the job and must never consult the whitelist, otherwise
+    /// removing a token would strand the escrow held in it.
     pub fn remove_token(env: Env, admin: Address, token: Address) {
         admin.require_auth();
         let current_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
