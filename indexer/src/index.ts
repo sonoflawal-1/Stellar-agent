@@ -13,6 +13,7 @@ import {
 } from "./db.js";
 import { SorobanEventPoller, type PollerOptions } from "./poller.js";
 import { EventHub, type EventFilter } from "./events.js";
+import { createMetricsHandler } from "./metrics.js";
 import {
   initTracing,
   shutdownTracing,
@@ -73,6 +74,11 @@ export type BearEventIndexerConfig = {
    */
   healthLagThreshold?: number;
   /**
+   * Bearer token required by `GET /metrics`. Defaults to the
+   * `METRICS_BEARER_TOKEN` environment variable; empty disables auth.
+   */
+  metricsBearerToken?: string;
+  /**
    * Migration options applied at startup. `openDatabase` runs pending
    * migrations by default; set `dryRun` to preview without applying, or
    * `rollbackTo` to revert to a previous schema version.
@@ -109,6 +115,7 @@ export class BearEventIndexer {
   private readonly apiPort: number;
   private readonly apiHost: string;
   private readonly healthLagThreshold: number;
+  private readonly metricsBearerToken: string | undefined;
   private readonly rpcServer: StellarRpc.Server;
   private server: Server | null = null;
 
@@ -132,6 +139,7 @@ export class BearEventIndexer {
     this.apiPort = config.apiPort ?? 0;
     this.apiHost = config.apiHost ?? "127.0.0.1";
     this.healthLagThreshold = config.healthLagThreshold ?? 50;
+    this.metricsBearerToken = config.metricsBearerToken ?? process.env.METRICS_BEARER_TOKEN;
     this.hub = new EventHub();
 
     const rpcServer = new StellarRpc.Server(config.rpcUrl, {
@@ -185,6 +193,7 @@ export class BearEventIndexer {
     };
     const restHandler = createRestHandler(restDeps);
     const reputationHandler = createReputationHandler(this.reputation);
+    const metricsHandler = createMetricsHandler(this.metricsBearerToken);
     const server = createServer((req, res) => {
       const path = (req.url ?? "/").split("?")[0];
       if (path === "/healthz") {
@@ -193,6 +202,10 @@ export class BearEventIndexer {
       }
       if (path === "/readyz") {
         void handleReadyz(req, res, () => this.getHealth());
+        return;
+      }
+      if (path === "/metrics") {
+        void metricsHandler(req, res);
         return;
       }
       if (path === "/api/events/stream") {
