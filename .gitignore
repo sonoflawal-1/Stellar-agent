@@ -49,6 +49,7 @@ mutation-results-*/
 **/__snapshots__/
 **/*.snap
 coverage/
+.lighthouseci/
 .nyc_output/
 *.lcov
 
