@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pino from "pino";
 import Database from "better-sqlite3";
+import { z } from "zod";
 import { AgentHealthMonitor } from "./src/monitor.js";
 
 const isProduction = process.env.NODE_ENV === "production";
@@ -210,6 +211,26 @@ export function setAgentStatus(agentId: string, status: AgentStatus): void {
 
 // JSON schema for agent manifests — closes #66
 const REQUIRED_STRING_FIELDS = ["id", "name", "description", "url"] as const;
+
+/** Approved capability tags for agent manifests. */
+export const APPROVED_TAGS: readonly string[] = [
+  "webdev",
+  "copywriting",
+  "research",
+  "naming",
+  "translation",
+  "data-analysis",
+  "seo",
+  "design",
+];
+
+export function validateTags(tags: string[]): string | null {
+  const invalid = tags
+    .map((t) => t.toLowerCase().trim())
+    .filter((t) => !APPROVED_TAGS.includes(t));
+  if (invalid.length === 0) return null;
+  return `unknown capability tag(s): [${invalid.join(", ")}]. Must match approved taxonomy: [${APPROVED_TAGS.join(", ")}]`;
+}
 
 export function validateManifest(m: unknown): string | null {
   if (typeof m !== "object" || m === null || Array.isArray(m))
@@ -725,7 +746,13 @@ if (isDirectExecution) {
 
   // Background liveness monitor: pings /health endpoints without blocking HTTP threads.
   const healthMonitor = new AgentHealthMonitor({
-    agents: activeAgents,
+    getAgents: () =>
+      new Map(
+        [...activeAgents].map(([id, entry]) => [
+          id,
+          { id, status: entry.status, manifestUrl: String(entry.manifest.url) },
+        ]),
+      ),
     setStatus: setAgentStatus,
     intervalMs: HEARTBEAT_INTERVAL_MS,
     logger,

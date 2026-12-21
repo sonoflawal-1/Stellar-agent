@@ -948,13 +948,127 @@ export interface GracefulShutdownDb {
   close: () => void;
 }
 
-export interface GracefulShutdownOptions {
+export interface RegistryConnection {
+  /** Registry base URL. Defaults to REGISTRY_URL, then http://localhost:4500. */
+  registryUrl?: string;
+  /** Registry API key. Defaults to REGISTRY_API_KEY. */
+  apiKey?: string;
+}
+
+export interface GracefulShutdownOptions extends RegistryConnection {
+  /** Overall drain deadline; the process exits 1 if work is still running after it. */
   timeoutMs?: number;
   logger?: Pick<Console, "log" | "warn" | "error">;
   exit?: (code: number) => void;
+  /** When set, the agent's heartbeat is stopped and it is removed from the registry. */
+  agentId?: string;
+  /** Extra cleanup, started as soon as the signal arrives (e.g. `() => queue.close()`). */
+  onShutdown?: () => unknown;
 }
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15000;
+const REGISTRY_REQUEST_TIMEOUT_MS = 5000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
+
+function resolveRegistry(connection: RegistryConnection): {
+  url: string;
+  headers: Record<string, string>;
+} {
+  const url = (
+    connection.registryUrl ??
+    process.env.REGISTRY_URL ??
+    "http://localhost:4500"
+  ).replace(/\/+$/, "");
+  const apiKey = connection.apiKey ?? process.env.REGISTRY_API_KEY?.trim();
+  // Without a configured key the registry expects its development x-api-key.
+  const headers: Record<string, string> = apiKey
+    ? { authorization: `Bearer ${apiKey}` }
+    : { "x-api-key": "dev-registry-key" };
+  return { url, headers };
+}
+
+/** Stop functions for running heartbeats, keyed by agent id. */
+const activeHeartbeats = new Map<string, () => Promise<void>>();
+
+/**
+ * Announce an agent to the registry and keep it listed with periodic heartbeats.
+ * Resolves after the first attempt; failures are logged and retried on the next beat.
+ * The returned function stops the heartbeat and waits for any request in flight.
+ */
+export async function startHeartbeat(
+  agentId: string,
+  options: RegistryConnection & {
+    intervalMs?: number;
+    logger?: Pick<Console, "log" | "warn" | "error">;
+  } = {},
+): Promise<() => Promise<void>> {
+  await activeHeartbeats.get(agentId)?.();
+
+  const { url, headers } = resolveRegistry(options);
+  const logger = options.logger ?? console;
+  let stopped = false;
+  let inFlight: Promise<void> | undefined;
+
+  const beat = (): Promise<void> => {
+    if (stopped) return Promise.resolve();
+    inFlight ??= (async () => {
+      try {
+        const res = await fetch(`${url}/heartbeat`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ agentId }),
+          signal: AbortSignal.timeout(REGISTRY_REQUEST_TIMEOUT_MS),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        logger.warn(`[${agentId}] heartbeat failed: ${(err as Error).message}`);
+      } finally {
+        inFlight = undefined;
+      }
+    })();
+    return inFlight;
+  };
+
+  const timer = setInterval(() => void beat(), options.intervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
+  const stop = async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (activeHeartbeats.get(agentId) === stop) activeHeartbeats.delete(agentId);
+    await inFlight;
+  };
+  activeHeartbeats.set(agentId, stop);
+  await beat();
+  return stop;
+}
+
+/**
+ * Stop an agent's heartbeat and remove it from the registry, which then reports
+ * it as Offline. The on-chain identity is untouched, so a restart keeps its id.
+ * Never throws: an unreachable registry must not block shutdown.
+ */
+export async function deregisterFromRegistry(
+  agentId: string,
+  options: RegistryConnection & { logger?: Pick<Console, "log" | "warn" | "error"> } = {},
+): Promise<boolean> {
+  const logger = options.logger ?? console;
+  // A heartbeat landing after the DELETE would list the agent again.
+  await activeHeartbeats.get(agentId)?.();
+  const { url, headers } = resolveRegistry(options);
+  try {
+    const res = await fetch(`${url}/agents/${encodeURIComponent(agentId)}`, {
+      method: "DELETE",
+      headers,
+      signal: AbortSignal.timeout(REGISTRY_REQUEST_TIMEOUT_MS),
+    });
+    // 404 means the registry already does not list the agent.
+    if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+    logger.log(`[${agentId}] deregistered from ${url}`);
+    return true;
+  } catch (err) {
+    logger.warn(`[${agentId}] could not deregister: ${(err as Error).message}`);
+    return false;
+  }
+}
 
 /**
  * Flush any buffered log output. Console writes are synchronous for TTYs and
@@ -969,13 +1083,16 @@ function flushLogs(logger: Pick<Console, "log" | "warn" | "error">): void {
 }
 
 /**
- * Install SIGTERM/SIGINT handlers that gracefully drain in-flight work.
- * Idempotent: repeated calls are ignored after the first registration.
+ * Install SIGTERM/SIGINT handlers that take the agent out of the registry, stop
+ * accepting work, and wait for in-flight work before exiting. Exits 0 once
+ * drained, or 1 if work is still running after `timeoutMs`.
+ *
+ * Returns a function that removes the handlers.
  */
 export function registerGracefulShutdown(
   server: GracefulShutdownServer,
   activeTaskTracker: ActiveTaskTracker,
-  db?: GracefulShutdownDb,
+  db?: GracefulShutdownDb | null,
   options: GracefulShutdownOptions = {},
 ): () => void {
   const logger = options.logger ?? console;
@@ -989,6 +1106,10 @@ export function registerGracefulShutdown(
     shuttingDown = true;
     logger.log(`[shutdown] received ${signal}, draining in-flight tasks...`);
 
+    // All of these start immediately; the deadline below covers them together.
+    const deregistered = options.agentId
+      ? deregisterFromRegistry(options.agentId, options)
+      : undefined;
     const serverClosed = new Promise<void>((resolve) => {
       try {
         server.close(() => resolve());
@@ -996,9 +1117,26 @@ export function registerGracefulShutdown(
         resolve();
       }
     });
+    const cleanedUp = (async () => {
+      try {
+        await options.onShutdown?.();
+      } catch (err) {
+        logger.error("[shutdown] onShutdown hook failed", err);
+      }
+    })();
+    // Requests still open when the signal arrived may track work until they
+    // finish, so the tracker is only final once the server has closed.
+    const tasksDone = serverClosed.then(() => activeTaskTracker.awaitAll(timeoutMs));
 
-    const drained = await activeTaskTracker.awaitAll(timeoutMs);
-    await serverClosed;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    const drained = await Promise.race([
+      Promise.all([tasksDone, cleanedUp, deregistered]).then(([done]) => done),
+      deadline,
+    ]);
+    clearTimeout(timer);
 
     if (!drained) {
       logger.warn(
@@ -1017,16 +1155,18 @@ export function registerGracefulShutdown(
       }
     }
 
-    flushLogs(logger);
     logger.log("[shutdown] complete");
+    flushLogs(logger);
     exit(0);
   };
 
+  // `on`, not `once`: Ctrl-C under npm/tsx delivers SIGINT twice, and with no
+  // listener left the second one would kill the process mid-task.
   const onSigterm = () => void shutdown("SIGTERM");
   const onSigint = () => void shutdown("SIGINT");
 
-  process.once("SIGTERM", onSigterm);
-  process.once("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  process.on("SIGINT", onSigint);
 
   return () => {
     process.removeListener("SIGTERM", onSigterm);
@@ -1113,6 +1253,11 @@ export interface TaskQueue {
   resume: () => Promise<void>;
   /** Wait for all currently queued/in-flight tasks to settle. */
   drain: () => Promise<void>;
+  /**
+   * Refuse new tasks, start no waiting ones, and wait for in-flight tasks.
+   * Waiting tasks stay persisted as pending for `resume()` on the next start.
+   */
+  close: () => Promise<void>;
   /** Current number of in-flight tasks. */
   activeCount: () => number;
   /** Snapshot of all known tasks. */
@@ -1166,6 +1311,7 @@ export function createTaskQueue<T = unknown>(options: TaskQueueOptions<T>): Task
   const waiting: string[] = [];
   const inFlight = new Set<Promise<unknown>>();
   let draining: Promise<void> | undefined;
+  let closed = false;
 
   const persist = async (task: QueuedTask<T>) => {
     try {
@@ -1178,9 +1324,11 @@ export function createTaskQueue<T = unknown>(options: TaskQueueOptions<T>): Task
   const runTask = async (task: QueuedTask<T>): Promise<void> => {
     task.status = "in-progress";
     task.updatedAt = new Date().toISOString();
-    await persist(task);
 
+    // Counted as in flight before the first await, so a shutdown at any point
+    // after a task is picked up waits for it.
     const exec = (async () => {
+      await persist(task);
       try {
         await withRetry(() => options.handler(task), {
           maxRetries,
@@ -1207,7 +1355,7 @@ export function createTaskQueue<T = unknown>(options: TaskQueueOptions<T>): Task
   };
 
   const pump = () => {
-    while (inFlight.size < concurrency && waiting.length > 0) {
+    while (!closed && inFlight.size < concurrency && waiting.length > 0) {
       const id = waiting.shift()!;
       const task = tasks.get(id);
       if (!task || task.status === "done") continue;
@@ -1217,6 +1365,7 @@ export function createTaskQueue<T = unknown>(options: TaskQueueOptions<T>): Task
 
   return {
     async enqueue<P>(payload: P): Promise<QueuedTask<P>> {
+      if (closed) throw new Error("task queue is closed: agent is shutting down");
       const now = new Date().toISOString();
       const task: QueuedTask<P> = {
         id: generateTaskId(),
@@ -1254,9 +1403,9 @@ export function createTaskQueue<T = unknown>(options: TaskQueueOptions<T>): Task
     async drain() {
       if (draining) return draining;
       draining = (async () => {
-        while (inFlight.size > 0 || waiting.length > 0) {
+        while (inFlight.size > 0 || (!closed && waiting.length > 0)) {
           pump();
-          if (inFlight.size === 0 && waiting.length === 0) break;
+          if (inFlight.size === 0) break;
           await Promise.allSettled([...inFlight]);
         }
       })();
@@ -1265,6 +1414,10 @@ export function createTaskQueue<T = unknown>(options: TaskQueueOptions<T>): Task
       } finally {
         draining = undefined;
       }
+    },
+    async close() {
+      closed = true;
+      await Promise.allSettled([...inFlight]);
     },
     activeCount: () => inFlight.size,
     tasks: () => [...tasks.values()],

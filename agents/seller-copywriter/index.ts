@@ -12,6 +12,7 @@ import {
   isMockLlm,
   MOCK_DELIVERABLES,
   callLlmWithRetry,
+  createActiveTaskTracker,
   registerGracefulShutdown,
   validateEnv,
   createTaskQueue,
@@ -48,6 +49,7 @@ const { app, seller, cfg } = await createSellerAgent({
 const groq = isMockLlm() ? null : new Groq({ apiKey: config.GROQ_API_KEY });
 const GROQ_MODEL = config.GROQ_MODEL ?? "llama-3.3-70b-versatile";
 
+const activeTaskTracker = createActiveTaskTracker();
 const taskQueue = createTaskQueue({
   agentId: AGENT_ID,
   agentDir: AGENT_DIR,
@@ -268,7 +270,6 @@ app.post("/job", limiter, async (req, res) => {
   );
 
   const taskKey = `job-${jobId}-${requestId}`;
-  activeTaskTracker.track(taskKey);
   try {
     await taskQueue.enqueue(
       taskKey,
@@ -284,8 +285,6 @@ app.post("/job", limiter, async (req, res) => {
       error: "failed to enqueue job",
       execution_time_ms: Date.now() - startedAt,
     });
-  } finally {
-    activeTaskTracker.untrack(taskKey);
   }
 });
 
@@ -293,6 +292,7 @@ await taskQueue.start();
 
 const server = app.listen(PORT, () => console.log(`[${AGENT_ID}] Listening on :${PORT}`));
 
-registerGracefulShutdown(server, activeTaskTracker, async () => {
-  await taskQueue.stop();
+registerGracefulShutdown(server, activeTaskTracker, null, {
+  agentId: AGENT_ID,
+  onShutdown: () => taskQueue.close(),
 });
