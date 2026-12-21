@@ -1,8 +1,42 @@
-# Default owner for the repository
-* @stellar/owners
+# Review ownership per area. The last matching pattern wins.
+# Owners must have write access to this repository; GitHub ignores any line
+# whose owner is unknown. Validate changes with:
+#   gh api 'repos/{owner}/{repo}/codeowners/errors?ref=<branch>'
 
-# Contract code requires owner review
-/contracts/ @stellar/owners
+# Default owner: root files and anything not listed below
+* @sonoflawal
 
-# Deployment metadata requires owner review
-/deployments/ @stellar/owners
+# Smart contracts (protected: see CONTRIBUTING.md)
+/contracts/ @sonoflawal
+
+# Deployment metadata (protected: see CONTRIBUTING.md)
+/deployments/ @sonoflawal
+
+# SDKs and shared packages
+/sdk/ @sonoflawal
+/packages/ @sonoflawal
+/python/ @sonoflawal
+
+# Dashboard, web apps, and API
+/dashboard/ @sonoflawal
+/apps/ @sonoflawal
+/api/ @sonoflawal
+/landing/ @sonoflawal
+
+# Indexer
+/indexer/ @sonoflawal
+
+# Agents, demo, and examples
+/agents/ @sonoflawal
+/demo/ @sonoflawal
+/examples/ @sonoflawal
+
+# Docs, scripts, and cross-package tests
+/docs/ @sonoflawal
+/scripts/ @sonoflawal
+/test/ @sonoflawal
+
+# CI, tooling, and repo configuration (includes this file)
+/.github/ @sonoflawal
+/.husky/ @sonoflawal
+/.claude/ @sonoflawal
