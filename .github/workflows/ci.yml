@@ -121,6 +121,30 @@ jobs:
       - name: Check bundle size (<15 KB gzipped)
         run: npm run size --workspace @marc-stellar/react
 
+  # Runs outside the root workspace: `react-package` needs a root `npm ci`, which
+  # is currently blocked by the lockfile and duplicate names under agents/.
+  react-async-hooks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    defaults:
+      run:
+        working-directory: packages/react
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Install package dependencies
+        run: npm install --prefix . --workspaces=false --no-package-lock --ignore-scripts
+      - name: Test useAsync and useCreateJob
+        run: >-
+          ./node_modules/.bin/vitest run src/hooks/useAsync.test.ts src/hooks/useCreateJob.test.ts
+          --coverage
+          --coverage.include=src/hooks/useAsync.ts
+          --coverage.include=src/hooks/useCreateJob.ts
+
   nextjs-ssr:
     runs-on: ubuntu-latest
     strategy:
