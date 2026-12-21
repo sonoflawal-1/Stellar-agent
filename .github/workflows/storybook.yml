@@ -1,0 +1,44 @@
+name: Storybook
+
+# Builds the @bear-protocol/react Storybook on pull requests. On main, docs.yml
+# calls this workflow and publishes the artifact with the rest of the docs site.
+on:
+  pull_request:
+    paths:
+      - 'packages/react/**'
+      - '.github/workflows/storybook.yml'
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Storybook
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/react
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: packages/react/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --workspaces=false
+
+      - name: Build Storybook
+        run: npm run build-storybook --workspaces=false
+
+      - name: Upload Storybook artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: storybook-static
+          path: packages/react/storybook-static
+          if-no-files-found: error
