@@ -432,6 +432,26 @@ changes quickly without being granted any control over funds.
   outstanding liabilities are preserved across pause/unpause.
 - Unpausing restores normal operation with the exact pre-pause state.
 
+## Cancellation and Provider Protection
+
+`cancel()` is a client-only, full refund of the unreleased budget. It is
+available only until the provider first submits; afterwards the client cannot
+reclaim the escrow alone.
+
+| Job state                      | Client `cancel()` | How the escrow is released                                                              |
+| ------------------------------ | ----------------- | --------------------------------------------------------------------------------------- |
+| `Funded`, nothing submitted    | Allowed           | `cancel()`, or `claim_refund()` after 7 days                                            |
+| `Funded`, revision pending     | `InvalidStatus`   | Provider resubmits and the job is evaluated, or `claim_refund()` 7 days after funding   |
+| `Submitted`                    | `InvalidStatus`   | Evaluator approval, or provider `claim_expired()` after 7 days (single-evaluator jobs)  |
+| `Disputed`                     | `InvalidStatus`   | Evaluator approval (`complete()` / `approve_job()`)                                     |
+
+There is currently no evaluator-driven refund and no timeout for `Disputed`
+jobs: if the evaluator never approves, the escrow stays locked.
+
+Milestone deliverables do not change the job status, so this protection does
+not cover them: a client can still reclaim milestones that were submitted but
+not yet approved.
+
 ## Evaluator Revision Requests
 
 Before a job reaches final evaluation, the evaluator may request a bounded
@@ -466,7 +486,7 @@ RevisionRequested ──(limit reached | deadline passed)──▶ Submitted (fi
 - The number of revision requests per job is **bounded** by a configured
   maximum (e.g. `max_revisions`). Once the bound is reached, further
   `request_revision` calls are rejected and the evaluator must proceed to
-  final evaluation (`approve_job` / `complete` / `cancel`).
+  final evaluation (`approve_job` / `complete`).
 - A revision request that is not answered before its deadline expires is
   treated as final: the job returns to `Submitted` with the last deliverable
   and no further revision requests are accepted for that job.
