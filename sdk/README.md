@@ -160,7 +160,7 @@ install link (`https://www.freighter.app/`) so apps can surface a helpful prompt
 | `createJob(keypair, provider, evaluator, token, budget, description)` | Create + fund an escrow job                   |
 | `submit(keypair, jobId, deliverable)`                                 | Provider submits work                         |
 | `complete(keypair, jobId)`                                            | Evaluator approves; triggers payout           |
-| `cancel(keypair, jobId)`                                              | Client cancels and recovers budget            |
+| `cancel(keypair, jobId)`                                              | Client recovers budget (before submission only) |
 | `createJobMultiEval(client, provider, evaluators, threshold, ...)`     | Fund a job requiring M-of-N evaluator approvals |
 | `approveJob(evaluator, jobId)`                                        | Record approval; pays out at quorum            |
 | `openChannel(payer, provider, deposit, voucherKeypair, token?)`       | Open a one-way escrowed payment channel         |

@@ -1056,7 +1056,9 @@ export class CommerceClient extends BaseClient {
    *
    * Transitions the job to `Cancelled` status and returns the full budget
    * to the client. Only the original client address can cancel a job, and
-   * only while it is in `Funded` or `Submitted` status.
+   * only while it is `Funded` and the provider has not yet submitted. After
+   * submission (including while disputed or awaiting a revision) the contract
+   * rejects the call with `InvalidStatus`.
    *
    * @param client - The client's Signer. Must match the job's `client` field.
    * @param jobId - The ID of the job to cancel.
