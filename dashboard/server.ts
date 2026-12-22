@@ -1,8 +1,3 @@
-Looking at the current file, I need to make several changes. However, I notice the file references several things that don't exist in the current content (`env`, `instrumentRpc`, `tracedRpc`, `tracedDb`, `activeEscrowJobsGauge`, `stellarEventsIngestedTotal`, `deliverableValidator`, `rpcServer`). These appear to be from a larger codebase that's been partially shown. I'll work with what's present and make the requested changes while preserving existing functionality.
-
-Since the step references new lib files (`lib/embeddings.ts`, `lib/readiness.ts`, `lib/apiError.ts`) that I need to import, and the audit store needs new filter/cursor support, I'll wire these in assuming those modules exist per the plan. Let me implement the changes:
-
-```typescript
 import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -133,6 +128,52 @@ function eventMatchesFilter(event: SorobanEvent, filter: EventFilter): boolean {
 
 const SSE_HEARTBEAT_MS = 30_000;
 const WS_HEARTBEAT_MS = 30_000;
+
+type SSEStreamOptions = {
+  helloData?: unknown;
+  replay?: (lastEventId: string) => Array<{ event: string; data: unknown; id?: string }>;
+  onEvent?: (send: (event: string, data: unknown, id?: string) => void) => void | (() => void);
+};
+
+function createSSEStream(req: Request, res: Response, options: SSEStreamOptions = {}) {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-store");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  const send = (event: string, data: unknown, id?: string) => {
+    try {
+      if (id !== undefined) res.write(`id: ${String(id)}\n`);
+      res.write(`event: ${event}\n`);
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      // Cleanup is handled by close events.
+    }
+  };
+
+  send("hello", options.helloData ?? { message: "connected" });
+  const lastEventId = req.header("last-event-id") ??
+    (typeof req.query.lastEventId === "string" ? req.query.lastEventId : undefined);
+  if (lastEventId && options.replay) {
+    for (const frame of options.replay(lastEventId)) {
+      send(frame.event, frame.data, frame.id);
+    }
+  }
+
+  const unsubscribe = options.onEvent?.(send);
+  const heartbeat = setInterval(() => send("ping", { t: Date.now(), retryAfterMs: 25_000 }), SSE_HEARTBEAT_MS);
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(heartbeat);
+    if (typeof unsubscribe === "function") unsubscribe();
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  return { send, cleanup };
+}
 
 // ── #726: OpenTelemetry distributed tracing ─────────────────────────────────
 // The SDK is initialized in ./lib/tracing.js (imported for its side effects at
@@ -1362,7 +1403,29 @@ app.get("/api/network", (req, res) => {
 });
 
 let statsCache: { ts: number; payload: unknown } | null = null;
-const STATS_CACHE_TTL_MS = env.STATS_CACHE_TTL_MS;
+let historicalStatsCache: { ts: number; payload: unknown } | null = null;
+
+function parsePositiveMs(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const STATS_CACHE_TTL_MS = parsePositiveMs(process.env.STATS_CACHE_TTL_MS, 15_000);
+
+function sendCachedJson(req: Request, res: Response, payload: unknown, ttlMs: number): void {
+  const body = JSON.stringify(payload);
+  const etag = `"${crypto.createHash("sha256").update(body).digest("base64url")}"`;
+  res.setHeader("Cache-Control", `public, max-age=${Math.ceil(ttlMs / 1000)}`);
+  res.setHeader("ETag", etag);
+
+  const ifNoneMatch = req.headers["if-none-match"];
+  if (typeof ifNoneMatch === "string" &&
+      ifNoneMatch.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.type("application/json").send(body);
+}
 
 // GET /api/stats
 app.get("/api/stats", async (req, res) => {
@@ -1386,7 +1449,7 @@ app.get("/api/stats", async (req, res) => {
       feeBps,
     };
     statsCache = { ts: Date.now(), payload };
-    res.json(payload);
+    sendCachedJson(req, res, payload, STATS_CACHE_TTL_MS);
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message });
   }
@@ -1439,8 +1502,13 @@ function dayKey(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-app.get("/api/stats/historical", async (_req, res) => {
+app.get("/api/stats/historical", async (req, res) => {
   try {
+    if (!req.query.refresh && historicalStatsCache &&
+        Date.now() - historicalStatsCache.ts < STATS_CACHE_TTL_MS) {
+      sendCachedJson(req, res, historicalStatsCache.payload, STATS_CACHE_TTL_MS);
+      return;
+    }
     const [agents, jobs] = await Promise.all([getAllAgents(), getAllJobs()]);
     const now = Date.now();
     const windowStart = now - HISTORICAL_DAYS * DAY_MS;
@@ -1563,7 +1631,7 @@ app.get("/api/stats/historical", async (_req, res) => {
       return Math.round(((current - previous) / previous) * 1000) / 10;
     };
 
-    res.json({
+    const payload = {
       days,
       topAgents,
       totals: {
@@ -1576,7 +1644,9 @@ app.get("/api/stats/historical", async (_req, res) => {
         jobsPct: pctDelta(currentJobs, prevJobs),
         avgSettlementPct: pctDelta(currentAvgSettlementMs, prevAvgSettlementMs),
       },
-    });
+    };
+    historicalStatsCache = { ts: Date.now(), payload };
+    sendCachedJson(req, res, payload, STATS_CACHE_TTL_MS);
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message });
   }
@@ -1627,42 +1697,25 @@ app.get("/api/jobs/:id/events", (req, res) => {
   const jobId = parsedId.data.id;
   const contractId = getRequestNetwork(req).commerceContract;
 
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders?.();
+  createSSEStream(req, res, {
+    helloData: { message: "connected", jobId: jobId.toString() },
 
-  const send = (event: string, data: unknown, id?: string) => {
-    try {
-      if (id) res.write(`id: ${id}\n`);
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch {
-      // Client disconnect cleanup runs on the response's close event.
-    }
-  };
-  send("hello", { message: "connected", jobId: jobId.toString() });
-
-  const onEvent = (event: SorobanEvent) => {
-    if (matchesJobEvent(event, contractId, jobId)) {
-      const eventType = getJobEventType(event) ?? "event";
-      send(
-        eventType,
-        { ...event, eventType },
-        event.id === undefined ? undefined : String(event.id),
-      );
-    }
-  };
-  eventHub.on("event", onEvent);
-
-  const heartbeat = setInterval(() => {
-    send("ping", { t: Date.now() });
-  }, SSE_HEARTBEAT_MS);
-
-  res.on("close", () => {
-    clearInterval(heartbeat);
-    eventHub.off("event", onEvent);
+    replay: (lastEventId) => eventHub.getBufferedEvents(lastEventId)
+      .filter((event) => matchesJobEvent(event, contractId, jobId))
+      .map((event) => {
+        const eventType = getJobEventType(event) ?? "event";
+        return { event: eventType, data: { ...event, eventType }, id: event.id?.toString() };
+      }),
+    onEvent: (send) => {
+      const onEvent = (event: SorobanEvent) => {
+        if (matchesJobEvent(event, contractId, jobId)) {
+          const eventType = getJobEventType(event) ?? "event";
+          send(eventType, { ...event, eventType }, event.id?.toString());
+        }
+      };
+      eventHub.on("event", onEvent);
+      return () => eventHub.off("event", onEvent);
+    },
   });
 });
 
@@ -1675,50 +1728,20 @@ app.get("/api/events/stream", (req, res) => {
     ...req.query,
     eventType: req.query.eventType ?? req.query.filter,
   } as Record<string, unknown>);
-  const lastEventId = req.header("last-event-id") ?? (req.query.lastEventId as string | undefined);
 
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders?.();
-
-  const send = (event: string, data: unknown, id?: string) => {
-    try {
-      if (id) res.write(`id: ${id}\n`);
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch {
-      // Client disconnected mid-write; cleanup happens on 'close'.
-    }
-  };
-
-  send("hello", { message: "connected", filter });
-
-  // Replay any buffered events the client missed (Last-Event-ID resume).
-  if (lastEventId) {
-    for (const buffered of eventHub.getBufferedEvents(lastEventId)) {
-      if (eventMatchesFilter(buffered, filter)) {
-        send("event", buffered, buffered.id);
-      }
-    }
-  }
-
-  const onEvent = (event: SorobanEvent) => {
-    if (eventMatchesFilter(event, filter)) {
-      send("event", event, event.id);
-    }
-  };
-
-  eventHub.on("event", onEvent);
-
-  const heartbeat = setInterval(() => {
-    send("ping", { t: Date.now(), retryAfterMs: 25_000 });
-  }, SSE_HEARTBEAT_MS);
-
-  req.on("close", () => {
-    clearInterval(heartbeat);
-    eventHub.off("event", onEvent);
+  createSSEStream(req, res, {
+    helloData: { message: "connected", filter },
+    replay: (lastEventId) => eventHub
+      .getBufferedEvents(lastEventId)
+      .filter((event) => eventMatchesFilter(event, filter))
+      .map((event) => ({ event: "event", data: event, id: event.id?.toString() })),
+    onEvent: (send) => {
+      const onEvent = (event: SorobanEvent) => {
+        if (eventMatchesFilter(event, filter)) send("event", event, event.id?.toString());
+      };
+      eventHub.on("event", onEvent);
+      return () => eventHub.off("event", onEvent);
+    },
   });
 });
 
@@ -1778,39 +1801,15 @@ app.get("/api/events", async (req, res) => {
 
 // Server-Sent Events: simple real-time stream for dashboard clients
 app.get("/api/stream", (req, res) => {
-  // Headers for SSE
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders?.();
-
-  const send = (event: string, data: unknown) => {
-    try {
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch (e) {
-      // ignore
-    }
-  };
-
-  // Emit a welcome ping
-  send("hello", { message: "connected" });
-
-  const onInvalidate = (payload: unknown) => {
-    send("invalidate", payload);
-  };
-
-  events.on("invalidate", onInvalidate);
-
-  // heartbeat
-  const hb = setInterval(
-    () => send("ping", { t: Date.now(), retryAfterMs: 25_000 }),
-    25000,
-  );
-
-  req.on("close", () => {
-    clearInterval(hb);
-    events.off("invalidate", onInvalidate);
+  createSSEStream(req, res, {
+    replay: (lastEventId) => eventHub
+      .getBufferedEvents(lastEventId)
+      .map((event) => ({ event: "event", data: event, id: event.id?.toString() })),
+    onEvent: (send) => {
+      const onInvalidate = (payload: unknown) => send("invalidate", payload);
+      events.on("invalidate", onInvalidate);
+      return () => events.off("invalidate", onInvalidate);
+    },
   });
 });
 
@@ -2710,8 +2709,18 @@ function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFun
 
 app.use(errorHandler);
 
+const isMainModule = process.argv[1] != null &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+let httpServer: ReturnType<typeof app.listen> | null = null;
+let wss: WebSocketServer | null = null;
+
+export function createApp() {
+  return app;
+}
+
 const PORT = Number(process.env.PORT ?? process.env.DASHBOARD_PORT ?? 3000);
-const httpServer = app.listen(PORT, () => {
+if (isMainModule) {
+httpServer = app.listen(PORT, () => {
   console.log(`Bear Dashboard → http://localhost:${PORT}`);
   console.log(`  Buyer:  ${buyerKeypair.publicKey()}`);
   console.log(`  Seller: ${sellerKeypair.publicKey()}`);
@@ -2723,7 +2732,7 @@ const httpServer = app.listen(PORT, () => {
 // their filter and { action: "unsubscribe" } to clear it. Newly indexed events
 // matching the active filter are pushed as { type: "event", event }. A heartbeat
 // ping is sent every 30 seconds to keep intermediaries from closing the socket.
-const wss = new WebSocketServer({ server: httpServer, path: "/events" });
+wss = new WebSocketServer({ server: httpServer!, path: "/events" });
 
 wss.on("connection", (socket: WebSocket) => {
   let filter: EventFilter = {};
@@ -2780,6 +2789,7 @@ wss.on("connection", (socket: WebSocket) => {
 
   sendJson({ type: "hello", message: "connected" });
 });
+}
 
 export { app, matchmaking, httpServer, wss, readOnlyDb, auditStore };
 export {
