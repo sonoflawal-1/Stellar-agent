@@ -61,7 +61,6 @@ const taskQueue = createTaskQueue({
       depth: ResearchDepth;
     };
     jobsActive++;
-    const releaseTask = activeTaskTracker.track(`job:${jobId}`);
     try {
       console.log(`[${AGENT_ID}] Calling Groq...`);
       const research = await generate(task, depth);
@@ -84,7 +83,6 @@ const taskQueue = createTaskQueue({
       throw err;
     } finally {
       jobsActive--;
-      releaseTask();
     }
   },
 });
@@ -347,4 +345,7 @@ async function handleJob(
 }
 
 const server = app.listen(PORT, () => console.log(`[${AGENT_ID}] Listening on :${PORT}`));
-registerGracefulShutdown(server, activeTaskTracker, () => taskQueue.close(), AGENT_ID);
+registerGracefulShutdown(server, activeTaskTracker, null, {
+  agentId: AGENT_ID,
+  onShutdown: () => taskQueue.close(),
+});

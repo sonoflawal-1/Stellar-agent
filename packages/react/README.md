@@ -534,16 +534,21 @@ import type { Agent, Job, JobStatus, UseAgentOptions } from '@bear-protocol/reac
 
 ## Storybook
 
-An interactive Storybook showcase documents every component and hook with live controls, dark/light theme toggles, and copy-pasteable code snippets for each story.
+Every component has stories covering its states: `AgentCard`, `EscrowStepper`, `JobStatusBadge` and `WalletConnectButton`. Each story has live controls, generated prop docs and an **Accessibility** panel (axe) from `@storybook/addon-a11y`.
+
+Run these from `packages/react`:
 
 ```bash
-npm run storybook        # start the local dev server (http://localhost:6006)
-npm run build-storybook  # build the static documentation site into storybook-static/
+npm install --workspaces=false
+npm run storybook --workspaces=false        # dev server at http://localhost:6006
+npm run build-storybook --workspaces=false  # static site in storybook-static/
 ```
 
-The static site is built and deployed to GitHub Pages from CI. Once deployed it is available at:
+Add stories next to the component as `src/components/<Component>.stories.tsx`.
 
-https://bear-protocol.github.io/bear-protocol/
+CI builds Storybook on every pull request that touches this package. On `main`, the Documentation workflow publishes it to GitHub Pages under `/storybook/`:
+
+https://sonoflawal-1.github.io/Stellar-agent/storybook/
 
 ## Development
 

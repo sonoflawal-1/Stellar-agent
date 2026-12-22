@@ -1,0 +1,78 @@
+# Example Prometheus alert rules for the indexer.
+# Metric reference: docs/OBSERVABILITY.md. Runbook: docs/runbooks/indexer-lag.md.
+# Assumes the scrape job is named "marc-indexer".
+groups:
+  - name: marc-indexer
+    rules:
+      - alert: IndexerDown
+        expr: up{job="marc-indexer"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Indexer {{ $labels.instance }} cannot be scraped"
+
+      # The main stall alert. The ledger gauges are only updated by the poll
+      # loop, so if the loop hangs or RPC is down they freeze at their last
+      # (possibly healthy) values. This timestamp still goes stale.
+      - alert: IndexerStalled
+        expr: time() - indexer_last_successful_poll_timestamp_seconds{job="marc-indexer"} > 300
+        labels:
+          severity: critical
+        annotations:
+          summary: "Indexer {{ $labels.instance }} has not completed a poll for {{ $value | humanizeDuration }}"
+          runbook: docs/runbooks/indexer-lag.md
+
+      # The timestamp is not exposed until a first poll succeeds, so
+      # IndexerStalled cannot fire for an indexer that never got that far.
+      - alert: IndexerNeverPolled
+        expr: up{job="marc-indexer"} == 1 unless on (job, instance) indexer_last_successful_poll_timestamp_seconds
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Indexer {{ $labels.instance }} is up but has never completed a poll"
+          runbook: docs/runbooks/indexer-lag.md
+
+      # Polls succeed but no ledger has ever been recorded as processed.
+      - alert: IndexerNoProgress
+        expr: indexer_chain_tip_ledger{job="marc-indexer"} unless on (job, instance) indexer_last_processed_ledger
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Indexer {{ $labels.instance }} sees the chain tip but has not recorded any processed ledger"
+          runbook: docs/runbooks/indexer-lag.md
+
+      # 60 ledgers is about 5 minutes at 5s per ledger. Normal lag is about
+      # CONFIRMATION_DEPTH (default 5) plus one poll interval.
+      - alert: IndexerLagHigh
+        expr: indexer_lag_ledgers{job="marc-indexer"} > 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Indexer {{ $labels.instance }} is {{ $value }} ledgers behind the chain tip"
+          runbook: docs/runbooks/indexer-lag.md
+
+      - alert: IndexerWebhookFailures
+        expr: |
+          sum by (job, instance) (rate(indexer_webhook_deliveries_total{job="marc-indexer", result="failure"}[10m]))
+            / sum by (job, instance) (rate(indexer_webhook_deliveries_total{job="marc-indexer"}[10m]))
+            > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of webhook deliveries from {{ $labels.instance }} are failing"
+
+      - alert: IndexerDbSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, instance, operation, le) (rate(indexer_db_operation_duration_seconds_bucket{job="marc-indexer"}[5m]))
+          ) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 of {{ $labels.operation }} on {{ $labels.instance }} is {{ $value | humanizeDuration }}"

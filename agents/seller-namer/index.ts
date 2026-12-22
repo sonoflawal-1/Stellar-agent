@@ -11,6 +11,7 @@ import {
   validatePrompt,
   isMockLlm,
   MOCK_DELIVERABLES,
+  createActiveTaskTracker,
   registerGracefulShutdown,
   createTaskQueue,
   submitDeliverable,
@@ -52,11 +53,7 @@ const queue = createTaskQueue({
 });
 
 // Tracks in-flight /job processing so graceful shutdown can wait for them.
-const activeTaskTracker = {
-  get active() {
-    return jobsActive;
-  },
-};
+const activeTaskTracker = createActiveTaskTracker();
 
 app.get("/health", (_req, res) => {
   res.json({

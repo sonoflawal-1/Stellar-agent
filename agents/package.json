@@ -1,6 +1,6 @@
 {
   "scripts": {
-    "test": "tsx --test shared.test.ts",
+    "test": "tsx --test shared.test.ts shutdown.test.ts",
     "typecheck": "tsc --noEmit -p registry/tsconfig.json && tsc --noEmit -p buyer/tsconfig.json && tsc --noEmit -p seller-webbuilder/tsconfig.json && tsc --noEmit -p seller-copywriter/tsconfig.json"
   },
   "engines": {

@@ -12,6 +12,7 @@ import {
   isMockLlm,
   MOCK_DELIVERABLES,
   callLlmWithRetry,
+  createActiveTaskTracker,
   registerGracefulShutdown,
   createTaskQueue,
   submitDeliverable,
@@ -64,32 +65,7 @@ let jobsCompleted = 0;
 let jobsFailed = 0;
 
 // Tracks in-flight /job processing so graceful shutdown can wait for them.
-const activeTasks = new Set<Promise<void>>();
-const activeTaskTracker = {
-  get size() {
-    return activeTasks.size;
-  },
-  track<T>(task: Promise<T>): Promise<T> {
-    const tracked = task.then(
-      () => undefined,
-      () => undefined,
-    );
-    activeTasks.add(tracked);
-    void tracked.finally(() => activeTasks.delete(tracked));
-    return task;
-  },
-  async drain(timeoutMs: number): Promise<boolean> {
-    if (activeTasks.size === 0) return true;
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
-    });
-    const drained = Promise.all([...activeTasks]).then(() => true as const);
-    const result = await Promise.race([drained, timeout]);
-    if (timer) clearTimeout(timer);
-    return result;
-  },
-};
+const activeTaskTracker = createActiveTaskTracker();
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -332,4 +308,7 @@ app.post("/job", limiter, async (req, res) => {
 });
 
 const server = app.listen(PORT, () => console.log(`[${AGENT_ID}] Listening on :${PORT}`));
-registerGracefulShutdown(server, activeTaskTracker, null, { agentId: AGENT_ID });
+registerGracefulShutdown(server, activeTaskTracker, null, {
+  agentId: AGENT_ID,
+  onShutdown: () => taskQueue.close(),
+});

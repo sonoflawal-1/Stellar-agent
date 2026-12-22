@@ -247,12 +247,16 @@ export class EventHub {
   private readonly maxListeners: number;
   /** Keys of events already published, used to drop duplicate ingestion. */
   private readonly seenKeys: Set<string>;
+  private readonly eventBuffer: SorobanEvent[];
+  private readonly bufferLimit: number;
 
-  constructor(maxListeners = 0) {
+  constructor(maxListeners = 0, bufferLimit = 1_000) {
     this.emitter = new EventEmitter();
     this.subscriptions = new Set();
     this.maxListeners = maxListeners;
     this.seenKeys = new Set();
+    this.bufferLimit = bufferLimit;
+    this.eventBuffer = [];
     // 0 means unlimited; useful for many concurrent SSE subscribers.
     this.emitter.setMaxListeners(maxListeners);
   }
@@ -314,8 +318,27 @@ export class EventHub {
         delivered += 1;
       }
     }
+    this.eventBuffer.push(event);
+    if (this.eventBuffer.length > this.bufferLimit) {
+      this.eventBuffer.shift();
+    }
+
     this.emitter.emit("event", event);
     return delivered;
+  }
+
+  /** Replay events newer than the supplied Last-Event-ID. */
+  getBufferedEvents(lastEventId: string): SorobanEvent[] {
+    const numericLastId = Number(lastEventId);
+    if (Number.isFinite(numericLastId)) {
+      return this.eventBuffer.filter((event) => {
+        const numericEventId = Number(event.id);
+        return Number.isFinite(numericEventId) && numericEventId > numericLastId;
+      });
+    }
+
+    const index = this.eventBuffer.findIndex((event) => String(event.id) === lastEventId);
+    return index >= 0 ? this.eventBuffer.slice(index + 1) : [...this.eventBuffer];
   }
 
   /** Number of active subscriptions. */
@@ -333,6 +356,7 @@ export class EventHub {
     }
     this.subscriptions.clear();
     this.seenKeys.clear();
+    this.eventBuffer.length = 0;
     this.emitter.removeAllListeners("event");
   }
 }
@@ -403,6 +427,3 @@ export function wsHeartbeat(): WsMessage {
 export const eventHub = new EventHub();
 
 export default eventHub;
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>

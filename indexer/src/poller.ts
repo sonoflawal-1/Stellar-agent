@@ -7,6 +7,7 @@ import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
 import { EventStore, type InsertEventParams } from "./db.js";
 import { ReputationEngine } from "./reputation.js";
 import { EventHub } from "./events.js";
+import { recordChainProgress, recordEventIngested, recordPollSuccess } from "./metrics.js";
 
 const tracer = trace.getTracer("bear-indexer-poller");
 
@@ -56,6 +57,8 @@ export const BEAR_EVENT_TYPES = [
 ] as const;
 
 export type BearEventType = (typeof BEAR_EVENT_TYPES)[number];
+
+const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set(BEAR_EVENT_TYPES);
 
 export type EventTopicHeader = {
   eventName: string;
@@ -439,12 +442,15 @@ export class SorobanEventPoller {
           }
         },
       );
+      recordChainProgress(this.store.getLastIndexedLedger(), latest.sequence);
+
       // Only process ledgers that have reached the confirmation depth.
       const confirmedLedger = latest.sequence - this.confirmationDepth;
       if (fromLedger > confirmedLedger) {
         this.log(
           `Waiting for confirmations: from=${fromLedger} confirmed=${confirmedLedger} latest=${latest.sequence}`,
         );
+        recordPollSuccess();
         return;
       }
 
@@ -452,6 +458,7 @@ export class SorobanEventPoller {
       // Events are flushed in a single batched insert (insertEventsBatch) so
       // the whole confirmed range is persisted atomically.
       const allInserts: InsertEventParams[] = [];
+      let fetchFailed = false;
 
       // Query each contract separately to stay within RPC limits
       for (const contractId of this.contracts) {
@@ -514,6 +521,7 @@ export class SorobanEventPoller {
             `Fetched ${inserts.length} events from contract ${contractId} (ledgers ${fromLedger}+)`,
           );
         } catch (err) {
+          fetchFailed = true;
           console.error(
             `[indexer] Failed to fetch events for contract ${contractId}:`,
             (err as Error).message,
@@ -531,6 +539,13 @@ export class SorobanEventPoller {
         confirmedLedger,
         confirmedHash.hash ?? undefined,
       );
+      for (const { event_type } of allInserts) {
+        // Bound label cardinality: contracts can emit arbitrary topic names.
+        recordEventIngested(KNOWN_EVENT_TYPES.has(event_type) ? event_type : "other");
+      }
+      // Read the watermark back rather than assuming it advanced.
+      recordChainProgress(this.store.getLastIndexedLedger(), latest.sequence);
+      if (!fetchFailed) recordPollSuccess();
       this.log(
         `Indexed ${allInserts.length} events across ${this.contracts.length} contract(s) up to confirmed ledger ${confirmedLedger}`,
       );

@@ -20,10 +20,21 @@ prefix_color() {
   done
 }
 
-# Kill any existing processes
-pkill -f "tsx index.ts" 2>/dev/null
-pkill -f "tsx server.ts" 2>/dev/null
-sleep 2
+# stop_and_wait PATTERN: SIGTERM matching processes and wait for them to exit.
+# The limit is above the agents' 15s drain timeout (see registerGracefulShutdown).
+stop_and_wait() {
+  pkill -f "$1" 2>/dev/null || return 0
+  for _ in $(seq 1 40); do
+    pgrep -f "$1" >/dev/null || return 0
+    sleep 0.5
+  done
+  echo "WARN: processes matching '$1' are still running"
+}
+
+# Stop any existing processes. Agents go first: they finish in-flight tasks and
+# deregister, which needs the registry to still be up.
+stop_and_wait "tsx index.ts"
+stop_and_wait "tsx server.ts"
 
 echo "Starting agent registry..."
 (cd agents/registry && npm start 2>&1) | prefix_color "$C_REGISTRY" "REGISTRY" &
