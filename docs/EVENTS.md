@@ -301,6 +301,18 @@ topic header above. Every event data object rejects undeclared fields.
       },
       "additionalProperties": false
     },
+    "UriUpdatedV3": {
+      "type": "object",
+      "required": ["agent_id", "revision", "content_hash"],
+      "properties": {
+        "agent_id": {"$ref": "#/$defs/U64"},
+        "revision": {"$ref": "#/$defs/U32", "minimum": 1},
+        "content_hash": {
+          "anyOf": [{"$ref": "#/$defs/Hash32"}, {"type": "null"}]
+        }
+      },
+      "additionalProperties": false
+    },
     "AgentDeregistered": {
       "type": "object",
       "required": ["agent_id"],
@@ -556,6 +568,29 @@ document they fetched matches what the agent committed on-chain.
 - **Compatibility**: historical v1 events and previously published v2 events
   without `metadata_hash` remain valid under their original definitions; the
   field must not be reinterpreted for older versions.
+
+### `UriUpdated` metadata revisions (v3)
+
+`UriUpdated` is emitted with topic version `3` and carries the metadata
+revision created by the update. Its value is described by `UriUpdatedV3`
+above. Only `UriUpdated` moved to version 3; the other identity events remain
+at version 2.
+
+- **Authorization**: only the agent's current owner, who must authorize the
+  call. Delegates, including those holding `PERM_UPDATE_URI`, cannot emit it.
+- **Data**: `agent_id` identifies the agent, `revision` is the new revision
+  number, and `content_hash` is the metadata document hash, or `null` when none
+  was supplied. The snapshot itself is available from
+  `get_metadata_revision(agent_id, revision)`.
+- **Ordering**: revisions increase by exactly one per update, so a gap means
+  the consumer missed an event. Registration creates revision `1` and emits
+  only `Registered`, so an agent's first `UriUpdated` carries revision `2`.
+  The exception is an agent with no tracked history, which starts at `1`.
+- **Failure cases**: an unauthorized caller, unknown agent, invalid URI or
+  exhausted revision counter fails the call, recording no revision and
+  emitting no event.
+- **Compatibility**: v1 and v2 `UriUpdated` events carry no revision. Consumers
+  must treat it as unknown rather than infer one.
 
 ### `BadgeIssuerGranted` and `BadgeIssuerRevoked` (v2)
 

@@ -410,3 +410,52 @@ Owners and auditors can inspect delegate grants without mutating state.
 - An expired-but-not-revoked delegation is still returned by inspection with
   its original mask and expiry; it simply grants no permissions.
 - Inspection of a non-existent agent is rejected with a typed error.
+
+---
+
+## Metadata version history (closes #1087)
+
+Every change to an agent's metadata is kept as an immutable, numbered revision.
+
+### Behaviour
+
+- `register` records revision `1`. Each successful `update_uri` or
+  `update_uri_with_hash` records the next revision, even if the URI and hash
+  are unchanged.
+- A `MetadataRevision` holds `revision`, `uri`, `schema_version`,
+  `content_hash`, `updated_by` (the authorizing owner) and `updated_at` (ledger
+  timestamp in seconds). Recorded revisions are never modified.
+- `metadata_revision(id)` returns the latest revision number.
+  `get_metadata_revision(id, revision)` returns one snapshot, and
+  `list_metadata_revisions(id, start_revision, limit)` returns an ascending
+  page of up to `MAX_REVISION_PAGE_SIZE` (50).
+- Updates emit `UriUpdated` v3, which includes the revision number. See
+  [EVENTS.md](./EVENTS.md).
+- Transferring ownership does not create a revision; numbering continues under
+  the new owner.
+- History is retained after `deregister`. IDs are never reused, so it stays
+  unambiguous, and deleting it would make the cost of `deregister` unbounded.
+- Each revision has its own persistent storage entry, so the cost of an update
+  does not grow with history. Entries get the standard 30-day TTL when written
+  and reads do not extend it, so older revisions may need a footprint restore.
+
+### Authorization rules
+
+- Only the agent's current owner may create a revision, and must authorize the
+  call. Previous owners and delegates (including those with `PERM_UPDATE_URI`)
+  are rejected.
+- Reading history is permissionless.
+
+### Boundary and failure cases
+
+- A rejected update (non-owner, unknown agent, or empty or oversized URI)
+  records no revision and emits no event.
+- An unknown agent has revision `0` and an empty history. Revision `0` and
+  revisions past the latest return `None`.
+- `start_revision = 0` is treated as `1`; a start past the latest revision
+  returns an empty page. A `limit` of `0` or above 50 fails with
+  `InvalidPageSize`.
+- Agents stored without a revision counter report `0`, and their next update
+  becomes revision `1`. Earlier metadata is not backfilled.
+- The counter does not wrap: updating at revision `u32::MAX` fails with
+  `RevisionOverflow`.

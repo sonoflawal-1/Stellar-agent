@@ -118,6 +118,8 @@ If anything in this file contradicts those docs, those docs win.
 
 ## Gotchas learned (append after each surprise)
 
+- `#[contracttype]`/`#[contractevent]`/`#[contractimpl]` only accept a literal in `BytesN<32>`, not a named constant. Compile-time symbols are limited to 9 characters; use `Symbol::new` at runtime for longer ones.
+- `agent-identity`'s `src/test.rs` does not compile (as of 2026-12-21), so `cargo test -p agent-identity` fails. Run `cargo test -p agent-identity --test metadata_history` for the integration tests.
 - Commerce job budgets enforce at least one whole token using whitelisted-token decimals; unconfigured tokens default to 7 decimals, and decimals above 38 are invalid.
 - Soroban's host rejects contract re-entry (`Contract re-entry is not allowed`). Still persist terminal state before token transfers; a failed transfer rolls back the transaction's storage writes.
 - `wasm32-unknown-unknown` target is deprecated by stellar-cli 25.x — use `wasm32v1-none`.
