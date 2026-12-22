@@ -5,6 +5,7 @@ import path from 'path';
 
 export interface AuditEntry {
   id?: number;
+  requestId?: string;
   timestamp: string;
   actor: string;
   action: string;

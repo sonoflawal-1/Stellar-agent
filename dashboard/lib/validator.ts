@@ -912,3 +912,5 @@ export class AgentMetadataValidator {
     };
   }
 }
+
+export default DeliverableValidator;
