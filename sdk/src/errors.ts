@@ -864,3 +864,87 @@ export function computeRetryDelay(attempt: number, policy: RetryPolicy): number 
   // Full jitter: random value in [0, capped].
   return Math.floor(Math.random() * capped);
 }
+
+// ---------------------------------------------------------------------------
+// RPC error helpers
+// ---------------------------------------------------------------------------
+
+/** Type guard: returns true when `err` is a {@link TransientRpcError}. */
+export function isTransientRpcError(err: unknown): err is TransientRpcError {
+  return err instanceof TransientRpcError;
+}
+
+/** Type guard: returns true when `err` is a {@link PermanentRpcError}. */
+export function isPermanentRpcError(err: unknown): err is PermanentRpcError {
+  return err instanceof PermanentRpcError;
+}
+
+/**
+ * Execute an operation under a retry policy, retrying only when
+ * `isRetryableError` returns `true` (#1113).
+ *
+ * Alias for {@link withRetry} — provided under the name used by index.ts.
+ */
+export const withRpcRetry = withRetry;
+
+/** High-level classification of an RPC error. */
+export type RpcErrorKind = "transient" | "permanent";
+
+/** Result of classifying an RPC error. */
+export interface RpcErrorClassification {
+  kind: RpcErrorKind;
+  retryable: boolean;
+  error: RpcError;
+}
+
+/** Contextual information passed to a retry attempt. */
+export interface RetryContext {
+  attempt: number;
+  maxAttempts: number;
+  lastError: unknown;
+  delayMs: number;
+}
+
+// ---------------------------------------------------------------------------
+// API error helpers
+// ---------------------------------------------------------------------------
+
+/** Type guard: returns true when `err` is a {@link MarcApiError}. */
+export function isMarcApiError(err: unknown): err is MarcApiError {
+  return err instanceof MarcApiError;
+}
+
+/** Raw parsed API error body shape. */
+export interface ApiErrorBody {
+  code: string;
+  message: string;
+  requestId?: string;
+}
+
+/** Well-known API error code values. */
+export type ApiErrorCode =
+  | "BAD_REQUEST"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "VALIDATION_FAILED"
+  | "RATE_LIMITED"
+  | "PAYMENT_REQUIRED"
+  | "INTERNAL_ERROR"
+  | "SERVICE_UNAVAILABLE"
+  | string;
+
+// ---------------------------------------------------------------------------
+// Challenge validation error (payment payee/asset allowlist — #956)
+// ---------------------------------------------------------------------------
+
+/**
+ * Thrown when a 402 challenge fails client-side payee/asset allowlist
+ * validation (#956).
+ *
+ * Alias for {@link ChallengeRejectedError} — the name used in index.ts.
+ */
+export const ChallengeValidationError = ChallengeRejectedError;
+export type ChallengeValidationError = ChallengeRejectedError;
+

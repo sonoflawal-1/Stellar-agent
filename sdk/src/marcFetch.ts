@@ -452,6 +452,23 @@ export interface MarcFetchOptions {
    * Default: `false` (preserves the existing `Response` return shape).
    */
   throwOnError?: boolean;
+  /**
+   * Optional `AbortSignal` for cancelling the request and any in-flight
+   * payment processing.  When the signal fires, the fetch rejects promptly
+   * with an `AbortError` and no further payment retries are attempted.
+   *
+   * Composable with `timeoutMs`: both a caller-supplied signal and the
+   * internal timeout controller are wired together so the first to fire wins.
+   *
+   * @example
+   * ```typescript
+   * const controller = new AbortController();
+   * const fetcher = marcFetch({ signer, signal: controller.signal });
+   * // Later:
+   * controller.abort();
+   * ```
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -565,6 +582,7 @@ export function marcFetch(opts: MarcFetchOptions) {
     onBudgetExceeded,
     maxPaymentHeaderBytes = DEFAULT_MAX_PAYMENT_HEADER_BYTES,
     throwOnError = false,
+    signal: outerSignal,
   } = opts;
 
   const maxPerRequestBig =
@@ -673,14 +691,38 @@ export function marcFetch(opts: MarcFetchOptions) {
       async (span) => {
         try {
           let response: Response;
-          if (typeof timeoutMs === "number" && timeoutMs > 0) {
+          // Abort immediately if the outer signal has already fired.
+          if (outerSignal?.aborted) {
+            throw new DOMException("The operation was aborted.", "AbortError");
+          }
+          if (typeof timeoutMs === "number" && timeoutMs > 0 || outerSignal) {
             const controller = new AbortController();
-            const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
+            // Wire the outer signal into the per-request controller so either
+            // the timeout or the caller can abort first.
+            const onAbort = () => controller.abort(outerSignal?.reason);
+            outerSignal?.addEventListener("abort", onAbort, { once: true });
+            const timeoutHandle =
+              typeof timeoutMs === "number" && timeoutMs > 0
+                ? setTimeout(() => controller.abort(new DOMException(`timeout after ${timeoutMs}ms`, "AbortError")), timeoutMs)
+                : undefined;
             requestInit.signal = controller.signal;
             try {
               response = await (fetchImpl ?? fetch)(input, requestInit);
+              // If the signal fired while fetch was in progress (e.g. a stub
+              // fetchImpl that ignores signals), surface the timeout/abort now.
+              if (controller.signal.aborted) {
+                const reason = controller.signal.reason;
+                if (reason instanceof Error) throw reason;
+                throw new DOMException(
+                  typeof timeoutMs === "number" && timeoutMs > 0
+                    ? `timeout after ${timeoutMs}ms`
+                    : "The operation was aborted.",
+                  "AbortError",
+                );
+              }
             } finally {
-              clearTimeout(timeoutHandle);
+              if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+              outerSignal?.removeEventListener("abort", onAbort);
             }
           } else {
             response = await (fetchImpl ?? fetch)(input, requestInit);
@@ -764,6 +806,10 @@ export function marcFetch(opts: MarcFetchOptions) {
 
     while (attempts < maxPaymentAttempts) {
       attempts += 1;
+      // Fail fast if the caller has already aborted.
+      if (outerSignal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
       try {
         const response = await baseFetch(input, requestInit);
         if (response.status !== 402 || attempts >= maxPaymentAttempts) {
@@ -912,7 +958,22 @@ export function marcFetch(opts: MarcFetchOptions) {
           lastResponse = retryResponse;
           if (retry < retries) {
             const delay = computeRetryDelay(retry, retryDelay, retryBackoff);
-            await new Promise((resolve) => setTimeout(resolve, delay));
+            // Respect abort signal during retry sleep.
+            await new Promise<void>((resolve, reject) => {
+              if (outerSignal?.aborted) {
+                reject(new DOMException("The operation was aborted.", "AbortError"));
+                return;
+              }
+              const timer = setTimeout(resolve, delay);
+              outerSignal?.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  reject(new DOMException("The operation was aborted.", "AbortError"));
+                },
+                { once: true },
+              );
+            });
           }
         }
 

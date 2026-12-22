@@ -59,6 +59,8 @@ export function subscribeJob(
  * Iterate indexed lifecycle events for a single job as an async iterator.
  * Built on {@link subscribeJob}; the iterator ends when the provided
  * `AbortSignal` aborts (or when the consumer breaks out of the loop).
+ *
+ * @alias watchJob
  */
 export async function* watchJobEvents(
   jobId: bigint | number | string,
@@ -111,3 +113,8 @@ export async function* watchJobEvents(
     close();
   }
 }
+
+/**
+ * Alias for {@link watchJobEvents} — provided for API symmetry (#873).
+ */
+export const watchJob = watchJobEvents;
