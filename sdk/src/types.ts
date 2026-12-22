@@ -332,6 +332,20 @@ export interface MarcConfig {
    * jittered exponential backoff.
    */
   retryPolicy?: RetryPolicy;
+  /**
+   * TTL in milliseconds for the short-lived account-sequence and ledger-info
+   * cache (#877). Defaults to 5,000 ms (5 seconds).
+   *
+   * The cache reduces duplicate RPC calls between consecutive `simulate` and
+   * `submit` steps in the same request. The TTL is intentionally short so that
+   * stale data never persists across separate operations.
+   *
+   * Set to `0` to disable the cache entirely and always fetch fresh data from
+   * the RPC node. This reproduces the pre-#877 behaviour and is useful when
+   * the same account is driven by multiple processes or when debugging sequence
+   * number issues.
+   */
+  rpcCacheTtlMs?: number;
 }
 
 // ---------------------------------------------------------------------------

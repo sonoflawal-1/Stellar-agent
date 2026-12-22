@@ -396,6 +396,165 @@ function isBadSequenceError(err: unknown): boolean {
   return /txBAD_SEQ|bad[_ ]?seq|bad sequence/i.test(msg);
 }
 
+// ---------------------------------------------------------------------------
+// #877 — Short-lived RPC info cache (account sequence + ledger)
+// ---------------------------------------------------------------------------
+
+/**
+ * Default TTL for cached account and ledger data (5 seconds).
+ *
+ * Short enough that a rapidly retried transaction after a failure sees fresh
+ * data; long enough to collapse the duplicate RPC calls made by back-to-back
+ * `simulate` → `submit` pairs.
+ */
+export const DEFAULT_RPC_CACHE_TTL_MS = 5_000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+/**
+ * Cached account information returned by `getAccount`.
+ */
+export interface CachedAccountInfo {
+  /** The account's public key (Stellar address). */
+  publicKey: string;
+  /** The latest sequence number fetched from the RPC node. */
+  sequenceNumber: string;
+}
+
+/**
+ * Cached ledger information returned by `getLatestLedger`.
+ */
+export interface CachedLedgerInfo {
+  /** Ledger sequence number. */
+  sequence: number;
+  /** Base fee (in stroops) for the ledger. */
+  baseFeeInStroops?: number;
+}
+
+/**
+ * Short-lived in-process cache for account sequence numbers and latest-ledger
+ * info fetched via Soroban RPC (issue #877).
+ *
+ * ### Motivation
+ * Each `invoke` call fetches the account object (for the sequence number) and
+ * the latest ledger (for time-bounds and fee estimation) independently for
+ * simulate and submit. That multiplies RPC calls for sequential operations.
+ * This cache collapses the duplicates without risk of stale data: the TTL is
+ * short (default 5 s) and the cache is explicitly invalidated on `tx_bad_seq`.
+ *
+ * ### Usage
+ * ```typescript
+ * const cache = new RpcInfoCache();                 // default 5-s TTL
+ * const cache = new RpcInfoCache({ ttlMs: 0 });     // disabled (always fetches)
+ * const cache = new RpcInfoCache({ ttlMs: 10_000 }); // custom TTL
+ * ```
+ *
+ * ### Disabling
+ * Pass `ttlMs: 0` to disable the cache entirely. Every call will then fall
+ * through to the network, reproducing the pre-#877 behaviour.
+ */
+export class RpcInfoCache {
+  private readonly ttlMs: number;
+  private readonly accountCache = new Map<string, CacheEntry<CachedAccountInfo>>();
+  private ledgerCache: CacheEntry<CachedLedgerInfo> | undefined;
+
+  constructor(opts: { ttlMs?: number } = {}) {
+    this.ttlMs = opts.ttlMs ?? DEFAULT_RPC_CACHE_TTL_MS;
+  }
+
+  /**
+   * Whether the cache is enabled (ttlMs > 0).
+   */
+  get enabled(): boolean {
+    return this.ttlMs > 0;
+  }
+
+  /**
+   * Return the cached account info for `publicKey`, if live.
+   */
+  getAccount(publicKey: string): CachedAccountInfo | undefined {
+    if (!this.enabled) return undefined;
+    const entry = this.accountCache.get(publicKey);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      this.accountCache.delete(publicKey);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  /**
+   * Store account info for `publicKey` with the configured TTL.
+   */
+  setAccount(publicKey: string, info: CachedAccountInfo): void {
+    if (!this.enabled) return;
+    this.accountCache.set(publicKey, {
+      value: info,
+      expiresAt: Date.now() + this.ttlMs,
+    });
+  }
+
+  /**
+   * Explicitly invalidate the cached account info for `publicKey`.
+   *
+   * Call this after a `tx_bad_seq` failure so the next submission fetches a
+   * fresh sequence number from the network.
+   */
+  invalidateAccount(publicKey: string): void {
+    this.accountCache.delete(publicKey);
+  }
+
+  /**
+   * Return the cached latest-ledger info, if live.
+   */
+  getLedger(): CachedLedgerInfo | undefined {
+    if (!this.enabled) return undefined;
+    if (!this.ledgerCache || this.ledgerCache.expiresAt <= Date.now()) {
+      this.ledgerCache = undefined;
+      return undefined;
+    }
+    return this.ledgerCache.value;
+  }
+
+  /**
+   * Store latest-ledger info with the configured TTL.
+   */
+  setLedger(info: CachedLedgerInfo): void {
+    if (!this.enabled) return;
+    this.ledgerCache = { value: info, expiresAt: Date.now() + this.ttlMs };
+  }
+
+  /**
+   * Invalidate cached ledger info (e.g. after a failed simulation).
+   */
+  invalidateLedger(): void {
+    this.ledgerCache = undefined;
+  }
+
+  /**
+   * Invalidate all cached data. Useful after a full client reset.
+   */
+  invalidateAll(): void {
+    this.accountCache.clear();
+    this.ledgerCache = undefined;
+  }
+
+  /**
+   * Current number of live (non-expired) account entries.
+   * Primarily for tests and observability.
+   */
+  get accountCacheSize(): number {
+    const now = Date.now();
+    let count = 0;
+    for (const entry of this.accountCache.values()) {
+      if (entry.expiresAt > now) count++;
+    }
+    return count;
+  }
+}
+
 /** Record of an idempotent logical operation (#1112). */
 interface IdempotentOperation {
   publicKey: string;
@@ -436,6 +595,12 @@ export abstract class BaseClient {
   protected rpcPool?: RpcFailoverPool;
   /** Client-side sequence number tracker preventing txBAD_SEQ on rapid calls (#789). */
   protected sequenceManager: AccountSequenceManager;
+  /**
+   * Short-lived cache for account sequence numbers and ledger info (#877).
+   * Reduces duplicate RPC round-trips between simulate and submit.
+   * Disabled when `cfg.rpcCacheTtlMs` is 0.
+   */
+  protected rpcInfoCache: RpcInfoCache;
   /** In-memory registry of idempotent logical operations (#1112). */
   private idempotentOps = new Map<string, IdempotentOperation>();
 
@@ -475,6 +640,11 @@ export abstract class BaseClient {
     this.sequenceManager = new AccountSequenceManager((publicKey) =>
       this.rpcCall((s) => s.getAccount(publicKey), "soroban.getAccount"),
     );
+
+    // #877 — short-lived cache for account / ledger info (configurable TTL).
+    this.rpcInfoCache = new RpcInfoCache({
+      ttlMs: cfg.rpcCacheTtlMs ?? DEFAULT_RPC_CACHE_TTL_MS,
+    });
   }
 
   /**

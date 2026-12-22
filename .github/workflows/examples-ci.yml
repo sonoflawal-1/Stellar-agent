@@ -26,3 +26,30 @@ jobs:
           npm ci
           npx tsc --noEmit
           npm run build
+
+  # #875 — smoke-test every paywall adapter example
+  paywall-examples-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        example:
+          - paywall-express
+          - paywall-fastify
+          - paywall-hono
+          - paywall-node-http
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install workspace dependencies
+        run: npm ci
+      - name: Build SDK
+        run: npm run build --workspace marc-stellar-sdk
+      - name: Install example dependencies
+        working-directory: examples/${{ matrix.example }}
+        run: npm install
+      - name: Run smoke tests for ${{ matrix.example }}
+        working-directory: examples/${{ matrix.example }}
+        run: node --test *.test.mjs
