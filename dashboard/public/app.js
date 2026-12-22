@@ -4624,7 +4624,7 @@
   var networkPresets = null;
   var networkPresetsPromise = null;
 
-  function getNetworkPresets() {
+  async function getNetworkPresets() {
     if (networkPresets) return Promise.resolve(networkPresets);
     if (networkPresetsPromise) return networkPresetsPromise;
     networkPresetsPromise = (async function () {

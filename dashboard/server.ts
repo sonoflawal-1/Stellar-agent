@@ -1,8 +1,3 @@
-Looking at the current file, I need to make several changes. However, I notice the file references several things that don't exist in the current content (`env`, `instrumentRpc`, `tracedRpc`, `tracedDb`, `activeEscrowJobsGauge`, `stellarEventsIngestedTotal`, `deliverableValidator`, `rpcServer`). These appear to be from a larger codebase that's been partially shown. I'll work with what's present and make the requested changes while preserving existing functionality.
-
-Since the step references new lib files (`lib/embeddings.ts`, `lib/readiness.ts`, `lib/apiError.ts`) that I need to import, and the audit store needs new filter/cursor support, I'll wire these in assuming those modules exist per the plan. Let me implement the changes:
-
-```typescript
 import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -133,6 +128,18 @@ function eventMatchesFilter(event: SorobanEvent, filter: EventFilter): boolean {
 
 const SSE_HEARTBEAT_MS = 30_000;
 const WS_HEARTBEAT_MS = 30_000;
+const activeSseResponses = new Set<Response>();
+
+function registerSseResponse(res: Response, cleanup: () => void): () => void {
+  activeSseResponses.add(res);
+  let cleaned = false;
+  return () => {
+    if (cleaned) return;
+    cleaned = true;
+    activeSseResponses.delete(res);
+    cleanup();
+  };
+}
 
 // ── #726: OpenTelemetry distributed tracing ─────────────────────────────────
 // The SDK is initialized in ./lib/tracing.js (imported for its side effects at
@@ -154,6 +161,7 @@ function tracingMiddleware(req: Request, res: Response, next: NextFunction) {
         "http.scheme": req.protocol,
         "http.host": req.headers.host ?? "",
         "http.user_agent": req.headers["user-agent"] ?? "",
+        "request.id": (req as any).requestId ?? req.header("x-request-id") ?? "",
       },
     },
     parentContext,
@@ -737,9 +745,30 @@ const jobStatusSchema = z.enum([
 
 const jobsQuerySchema = z.object({
   status: z.string().min(1).optional(),
+  client: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+  cursor: z.string().min(1).optional(),
   page: z.coerce.number().int().positive().default(1),
   limit: z.coerce.number().int().positive().max(100).default(24),
 });
+
+const walletQuerySchema = z.object({
+  limit: z.coerce.number().int().positive().max(100).default(24),
+  cursor: z.string().min(1).optional(),
+  status: z.string().min(1).optional(),
+  client: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+});
+
+function decodeCursor(cursor: string | undefined): number {
+  if (!cursor) return 0;
+  const parsed = Number.parseInt(Buffer.from(cursor, "base64url").toString("utf8"), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function encodeCursor(offset: number): string {
+  return Buffer.from(String(offset), "utf8").toString("base64url");
+}
 
 const agentsQuerySchema = z.object({
   page: z.coerce.number().int().positive().default(1),
@@ -944,12 +973,14 @@ function auditAdminAction(req: Request, res: Response, next: NextFunction) {
   const path = req.originalUrl || req.url;
   res.on("finish", () => {
     const entry: AuditEntry = {
-      at: new Date().toISOString(),
-      method: req.method,
-      path,
-      wallet: String((req as any).walletAddress ?? req.body?.wallet ?? req.body?.publicKey ?? ""),
-      statusCode: res.statusCode,
-      ipHash: hashIp(req.ip),
+      timestamp: new Date().toISOString(),
+      actor: String((req as any).walletAddress ?? req.body?.wallet ?? req.body?.publicKey ?? "unknown"),
+      action: `${req.method} ${path}`,
+      payload: JSON.stringify({
+        statusCode: res.statusCode,
+        ipHash: hashIp(req.ip),
+        requestId: (req as any).requestId ?? res.locals.requestId,
+      }),
     };
     try {
       auditStore.insert(entry);
@@ -1632,6 +1663,7 @@ app.get("/api/jobs/:id/events", (req, res) => {
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders?.();
+  activeSseResponses.add(res);
 
   const send = (event: string, data: unknown, id?: string) => {
     try {
@@ -1661,6 +1693,7 @@ app.get("/api/jobs/:id/events", (req, res) => {
   }, SSE_HEARTBEAT_MS);
 
   res.on("close", () => {
+    activeSseResponses.delete(res);
     clearInterval(heartbeat);
     eventHub.off("event", onEvent);
   });
@@ -1682,6 +1715,7 @@ app.get("/api/events/stream", (req, res) => {
   res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders?.();
+  activeSseResponses.add(res);
 
   const send = (event: string, data: unknown, id?: string) => {
     try {
@@ -1717,6 +1751,7 @@ app.get("/api/events/stream", (req, res) => {
   }, SSE_HEARTBEAT_MS);
 
   req.on("close", () => {
+    activeSseResponses.delete(res);
     clearInterval(heartbeat);
     eventHub.off("event", onEvent);
   });
@@ -1783,6 +1818,7 @@ app.get("/api/stream", (req, res) => {
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
   res.flushHeaders?.();
+  activeSseResponses.add(res);
 
   const send = (event: string, data: unknown) => {
     try {
@@ -1809,6 +1845,7 @@ app.get("/api/stream", (req, res) => {
   );
 
   req.on("close", () => {
+    activeSseResponses.delete(res);
     clearInterval(hb);
     events.off("invalidate", onInvalidate);
   });
@@ -1817,18 +1854,31 @@ app.get("/api/stream", (req, res) => {
 // GET /api/wallets
 app.get("/api/wallets", async (req, res) => {
   try {
+    const parsed = walletQuerySchema.parse(req.query);
     const preset = getRequestNetwork(req);
     const buyerPub = buyerKeypair.publicKey();
     const sellerPub = sellerKeypair.publicKey();
-    const [buyerXlm, sellerXlm, buyerMusd, sellerMusd] = await Promise.all([
-      getXlmBalance(buyerPub, preset.horizonUrl),
-      getXlmBalance(sellerPub, preset.horizonUrl),
-      getTokenBalance(buyerPub, preset),
-      getTokenBalance(sellerPub, preset),
-    ]);
+    const allWallets = [
+      { address: buyerPub, role: "buyer" },
+      { address: sellerPub, role: "seller" },
+    ].filter((wallet) => {
+      if (parsed.status) return String(wallet.role).toLowerCase() === parsed.status.toLowerCase();
+      if (parsed.client && wallet.role !== parsed.client) return false;
+      if (parsed.provider && wallet.role !== parsed.provider) return false;
+      return true;
+    });
+    const offset = decodeCursor(parsed.cursor);
+    const wallets = allWallets.slice(offset, offset + parsed.limit);
+    const items = await Promise.all(wallets.map(async (wallet) => ({
+      ...wallet,
+      xlm: await getXlmBalance(wallet.address, preset.horizonUrl),
+      musd: await getTokenBalance(wallet.address, preset),
+    })));
+    const nextOffset = offset + items.length;
     res.json({
-      buyer: { address: buyerPub, xlm: buyerXlm, musd: buyerMusd },
-      seller: { address: sellerPub, xlm: sellerXlm, musd: sellerMusd },
+      items,
+      limit: parsed.limit,
+      nextCursor: nextOffset < allWallets.length ? encodeCursor(nextOffset) : null,
     });
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message });
@@ -1995,18 +2045,24 @@ app.post(
 app.get("/api/jobs", async (req, res) => {
   try {
     const parsed = jobsQuerySchema.parse(req.query);
-    const page = await tracedDb("getJobsPage", () => getJobsPage(parsed.page, parsed.limit));
+    const cursorOffset = decodeCursor(parsed.cursor);
+    const effectivePage = parsed.cursor ? Math.floor(cursorOffset / parsed.limit) + 1 : parsed.page;
+    const page = await tracedDb("getJobsPage", () => getJobsPage(effectivePage, parsed.limit));
     let jobs = page.items;
     if (parsed.status === "Active") {
       jobs = jobs.filter((j) => j.status === "Funded" || j.status === "Submitted");
     } else if (parsed.status) {
       jobs = jobs.filter((j) => j.status === parsed.status);
     }
+    if (parsed.client) jobs = jobs.filter((j) => String(j.client ?? j.buyer ?? "") === parsed.client);
+    if (parsed.provider) jobs = jobs.filter((j) => String(j.provider ?? j.seller ?? "") === parsed.provider);
+    const nextCursor = page.hasNext ? encodeCursor(effectivePage * parsed.limit) : null;
     res.json({
       page: page.page,
       limit: page.pageSize,
       total: page.total,
       hasNext: page.hasNext,
+      nextCursor,
       items: serialize(await Promise.all(jobs.map(async (job) => ({
         ...job,
         evaluatorProgress: await commerce.getEvaluatorProgress(job.id).catch(() => null),
@@ -2724,6 +2780,19 @@ const httpServer = app.listen(PORT, () => {
 // matching the active filter are pushed as { type: "event", event }. A heartbeat
 // ping is sent every 30 seconds to keep intermediaries from closing the socket.
 const wss = new WebSocketServer({ server: httpServer, path: "/events" });
+
+function closeActiveSseStreams(): void {
+  for (const stream of activeSseResponses) {
+    if (!stream.destroyed) stream.end();
+  }
+  activeSseResponses.clear();
+}
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.once(signal, () => {
+    closeActiveSseStreams();
+  });
+}
 
 wss.on("connection", (socket: WebSocket) => {
   let filter: EventFilter = {};
