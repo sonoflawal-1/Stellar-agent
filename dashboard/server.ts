@@ -128,17 +128,51 @@ function eventMatchesFilter(event: SorobanEvent, filter: EventFilter): boolean {
 
 const SSE_HEARTBEAT_MS = 30_000;
 const WS_HEARTBEAT_MS = 30_000;
-const activeSseResponses = new Set<Response>();
 
-function registerSseResponse(res: Response, cleanup: () => void): () => void {
-  activeSseResponses.add(res);
+type SSEStreamOptions = {
+  helloData?: unknown;
+  replay?: (lastEventId: string) => Array<{ event: string; data: unknown; id?: string }>;
+  onEvent?: (send: (event: string, data: unknown, id?: string) => void) => void | (() => void);
+};
+
+function createSSEStream(req: Request, res: Response, options: SSEStreamOptions = {}) {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-store");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  const send = (event: string, data: unknown, id?: string) => {
+    try {
+      if (id !== undefined) res.write(`id: ${String(id)}\n`);
+      res.write(`event: ${event}\n`);
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      // Cleanup is handled by close events.
+    }
+  };
+
+  send("hello", options.helloData ?? { message: "connected" });
+  const lastEventId = req.header("last-event-id") ??
+    (typeof req.query.lastEventId === "string" ? req.query.lastEventId : undefined);
+  if (lastEventId && options.replay) {
+    for (const frame of options.replay(lastEventId)) {
+      send(frame.event, frame.data, frame.id);
+    }
+  }
+
+  const unsubscribe = options.onEvent?.(send);
+  const heartbeat = setInterval(() => send("ping", { t: Date.now(), retryAfterMs: 25_000 }), SSE_HEARTBEAT_MS);
   let cleaned = false;
-  return () => {
+  const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    activeSseResponses.delete(res);
-    cleanup();
+    clearInterval(heartbeat);
+    if (typeof unsubscribe === "function") unsubscribe();
   };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  return { send, cleanup };
 }
 
 // ── #726: OpenTelemetry distributed tracing ─────────────────────────────────
@@ -161,7 +195,6 @@ function tracingMiddleware(req: Request, res: Response, next: NextFunction) {
         "http.scheme": req.protocol,
         "http.host": req.headers.host ?? "",
         "http.user_agent": req.headers["user-agent"] ?? "",
-        "request.id": (req as any).requestId ?? req.header("x-request-id") ?? "",
       },
     },
     parentContext,
@@ -745,30 +778,9 @@ const jobStatusSchema = z.enum([
 
 const jobsQuerySchema = z.object({
   status: z.string().min(1).optional(),
-  client: z.string().min(1).optional(),
-  provider: z.string().min(1).optional(),
-  cursor: z.string().min(1).optional(),
   page: z.coerce.number().int().positive().default(1),
   limit: z.coerce.number().int().positive().max(100).default(24),
 });
-
-const walletQuerySchema = z.object({
-  limit: z.coerce.number().int().positive().max(100).default(24),
-  cursor: z.string().min(1).optional(),
-  status: z.string().min(1).optional(),
-  client: z.string().min(1).optional(),
-  provider: z.string().min(1).optional(),
-});
-
-function decodeCursor(cursor: string | undefined): number {
-  if (!cursor) return 0;
-  const parsed = Number.parseInt(Buffer.from(cursor, "base64url").toString("utf8"), 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-}
-
-function encodeCursor(offset: number): string {
-  return Buffer.from(String(offset), "utf8").toString("base64url");
-}
 
 const agentsQuerySchema = z.object({
   page: z.coerce.number().int().positive().default(1),
@@ -973,14 +985,12 @@ function auditAdminAction(req: Request, res: Response, next: NextFunction) {
   const path = req.originalUrl || req.url;
   res.on("finish", () => {
     const entry: AuditEntry = {
-      timestamp: new Date().toISOString(),
-      actor: String((req as any).walletAddress ?? req.body?.wallet ?? req.body?.publicKey ?? "unknown"),
-      action: `${req.method} ${path}`,
-      payload: JSON.stringify({
-        statusCode: res.statusCode,
-        ipHash: hashIp(req.ip),
-        requestId: (req as any).requestId ?? res.locals.requestId,
-      }),
+      at: new Date().toISOString(),
+      method: req.method,
+      path,
+      wallet: String((req as any).walletAddress ?? req.body?.wallet ?? req.body?.publicKey ?? ""),
+      statusCode: res.statusCode,
+      ipHash: hashIp(req.ip),
     };
     try {
       auditStore.insert(entry);
@@ -1393,7 +1403,29 @@ app.get("/api/network", (req, res) => {
 });
 
 let statsCache: { ts: number; payload: unknown } | null = null;
-const STATS_CACHE_TTL_MS = env.STATS_CACHE_TTL_MS;
+let historicalStatsCache: { ts: number; payload: unknown } | null = null;
+
+function parsePositiveMs(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const STATS_CACHE_TTL_MS = parsePositiveMs(process.env.STATS_CACHE_TTL_MS, 15_000);
+
+function sendCachedJson(req: Request, res: Response, payload: unknown, ttlMs: number): void {
+  const body = JSON.stringify(payload);
+  const etag = `"${crypto.createHash("sha256").update(body).digest("base64url")}"`;
+  res.setHeader("Cache-Control", `public, max-age=${Math.ceil(ttlMs / 1000)}`);
+  res.setHeader("ETag", etag);
+
+  const ifNoneMatch = req.headers["if-none-match"];
+  if (typeof ifNoneMatch === "string" &&
+      ifNoneMatch.split(",").map((value) => value.trim().replace(/^W\//, "")).includes(etag)) {
+    res.status(304).end();
+    return;
+  }
+  res.type("application/json").send(body);
+}
 
 // GET /api/stats
 app.get("/api/stats", async (req, res) => {
@@ -1417,7 +1449,7 @@ app.get("/api/stats", async (req, res) => {
       feeBps,
     };
     statsCache = { ts: Date.now(), payload };
-    res.json(payload);
+    sendCachedJson(req, res, payload, STATS_CACHE_TTL_MS);
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message });
   }
@@ -1470,8 +1502,13 @@ function dayKey(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-app.get("/api/stats/historical", async (_req, res) => {
+app.get("/api/stats/historical", async (req, res) => {
   try {
+    if (!req.query.refresh && historicalStatsCache &&
+        Date.now() - historicalStatsCache.ts < STATS_CACHE_TTL_MS) {
+      sendCachedJson(req, res, historicalStatsCache.payload, STATS_CACHE_TTL_MS);
+      return;
+    }
     const [agents, jobs] = await Promise.all([getAllAgents(), getAllJobs()]);
     const now = Date.now();
     const windowStart = now - HISTORICAL_DAYS * DAY_MS;
@@ -1594,7 +1631,7 @@ app.get("/api/stats/historical", async (_req, res) => {
       return Math.round(((current - previous) / previous) * 1000) / 10;
     };
 
-    res.json({
+    const payload = {
       days,
       topAgents,
       totals: {
@@ -1607,7 +1644,9 @@ app.get("/api/stats/historical", async (_req, res) => {
         jobsPct: pctDelta(currentJobs, prevJobs),
         avgSettlementPct: pctDelta(currentAvgSettlementMs, prevAvgSettlementMs),
       },
-    });
+    };
+    historicalStatsCache = { ts: Date.now(), payload };
+    sendCachedJson(req, res, payload, STATS_CACHE_TTL_MS);
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message });
   }
@@ -1658,44 +1697,25 @@ app.get("/api/jobs/:id/events", (req, res) => {
   const jobId = parsedId.data.id;
   const contractId = getRequestNetwork(req).commerceContract;
 
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders?.();
-  activeSseResponses.add(res);
+  createSSEStream(req, res, {
+    helloData: { message: "connected", jobId: jobId.toString() },
 
-  const send = (event: string, data: unknown, id?: string) => {
-    try {
-      if (id) res.write(`id: ${id}\n`);
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch {
-      // Client disconnect cleanup runs on the response's close event.
-    }
-  };
-  send("hello", { message: "connected", jobId: jobId.toString() });
-
-  const onEvent = (event: SorobanEvent) => {
-    if (matchesJobEvent(event, contractId, jobId)) {
-      const eventType = getJobEventType(event) ?? "event";
-      send(
-        eventType,
-        { ...event, eventType },
-        event.id === undefined ? undefined : String(event.id),
-      );
-    }
-  };
-  eventHub.on("event", onEvent);
-
-  const heartbeat = setInterval(() => {
-    send("ping", { t: Date.now() });
-  }, SSE_HEARTBEAT_MS);
-
-  res.on("close", () => {
-    activeSseResponses.delete(res);
-    clearInterval(heartbeat);
-    eventHub.off("event", onEvent);
+    replay: (lastEventId) => eventHub.getBufferedEvents(lastEventId)
+      .filter((event) => matchesJobEvent(event, contractId, jobId))
+      .map((event) => {
+        const eventType = getJobEventType(event) ?? "event";
+        return { event: eventType, data: { ...event, eventType }, id: event.id?.toString() };
+      }),
+    onEvent: (send) => {
+      const onEvent = (event: SorobanEvent) => {
+        if (matchesJobEvent(event, contractId, jobId)) {
+          const eventType = getJobEventType(event) ?? "event";
+          send(eventType, { ...event, eventType }, event.id?.toString());
+        }
+      };
+      eventHub.on("event", onEvent);
+      return () => eventHub.off("event", onEvent);
+    },
   });
 });
 
@@ -1708,52 +1728,20 @@ app.get("/api/events/stream", (req, res) => {
     ...req.query,
     eventType: req.query.eventType ?? req.query.filter,
   } as Record<string, unknown>);
-  const lastEventId = req.header("last-event-id") ?? (req.query.lastEventId as string | undefined);
 
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders?.();
-  activeSseResponses.add(res);
-
-  const send = (event: string, data: unknown, id?: string) => {
-    try {
-      if (id) res.write(`id: ${id}\n`);
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch {
-      // Client disconnected mid-write; cleanup happens on 'close'.
-    }
-  };
-
-  send("hello", { message: "connected", filter });
-
-  // Replay any buffered events the client missed (Last-Event-ID resume).
-  if (lastEventId) {
-    for (const buffered of eventHub.getBufferedEvents(lastEventId)) {
-      if (eventMatchesFilter(buffered, filter)) {
-        send("event", buffered, buffered.id);
-      }
-    }
-  }
-
-  const onEvent = (event: SorobanEvent) => {
-    if (eventMatchesFilter(event, filter)) {
-      send("event", event, event.id);
-    }
-  };
-
-  eventHub.on("event", onEvent);
-
-  const heartbeat = setInterval(() => {
-    send("ping", { t: Date.now(), retryAfterMs: 25_000 });
-  }, SSE_HEARTBEAT_MS);
-
-  req.on("close", () => {
-    activeSseResponses.delete(res);
-    clearInterval(heartbeat);
-    eventHub.off("event", onEvent);
+  createSSEStream(req, res, {
+    helloData: { message: "connected", filter },
+    replay: (lastEventId) => eventHub
+      .getBufferedEvents(lastEventId)
+      .filter((event) => eventMatchesFilter(event, filter))
+      .map((event) => ({ event: "event", data: event, id: event.id?.toString() })),
+    onEvent: (send) => {
+      const onEvent = (event: SorobanEvent) => {
+        if (eventMatchesFilter(event, filter)) send("event", event, event.id?.toString());
+      };
+      eventHub.on("event", onEvent);
+      return () => eventHub.off("event", onEvent);
+    },
   });
 });
 
@@ -1813,72 +1801,33 @@ app.get("/api/events", async (req, res) => {
 
 // Server-Sent Events: simple real-time stream for dashboard clients
 app.get("/api/stream", (req, res) => {
-  // Headers for SSE
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders?.();
-  activeSseResponses.add(res);
-
-  const send = (event: string, data: unknown) => {
-    try {
-      res.write(`event: ${event}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    } catch (e) {
-      // ignore
-    }
-  };
-
-  // Emit a welcome ping
-  send("hello", { message: "connected" });
-
-  const onInvalidate = (payload: unknown) => {
-    send("invalidate", payload);
-  };
-
-  events.on("invalidate", onInvalidate);
-
-  // heartbeat
-  const hb = setInterval(
-    () => send("ping", { t: Date.now(), retryAfterMs: 25_000 }),
-    25000,
-  );
-
-  req.on("close", () => {
-    activeSseResponses.delete(res);
-    clearInterval(hb);
-    events.off("invalidate", onInvalidate);
+  createSSEStream(req, res, {
+    replay: (lastEventId) => eventHub
+      .getBufferedEvents(lastEventId)
+      .map((event) => ({ event: "event", data: event, id: event.id?.toString() })),
+    onEvent: (send) => {
+      const onInvalidate = (payload: unknown) => send("invalidate", payload);
+      events.on("invalidate", onInvalidate);
+      return () => events.off("invalidate", onInvalidate);
+    },
   });
 });
 
 // GET /api/wallets
 app.get("/api/wallets", async (req, res) => {
   try {
-    const parsed = walletQuerySchema.parse(req.query);
     const preset = getRequestNetwork(req);
     const buyerPub = buyerKeypair.publicKey();
     const sellerPub = sellerKeypair.publicKey();
-    const allWallets = [
-      { address: buyerPub, role: "buyer" },
-      { address: sellerPub, role: "seller" },
-    ].filter((wallet) => {
-      if (parsed.status) return String(wallet.role).toLowerCase() === parsed.status.toLowerCase();
-      if (parsed.client && wallet.role !== parsed.client) return false;
-      if (parsed.provider && wallet.role !== parsed.provider) return false;
-      return true;
-    });
-    const offset = decodeCursor(parsed.cursor);
-    const wallets = allWallets.slice(offset, offset + parsed.limit);
-    const items = await Promise.all(wallets.map(async (wallet) => ({
-      ...wallet,
-      xlm: await getXlmBalance(wallet.address, preset.horizonUrl),
-      musd: await getTokenBalance(wallet.address, preset),
-    })));
-    const nextOffset = offset + items.length;
+    const [buyerXlm, sellerXlm, buyerMusd, sellerMusd] = await Promise.all([
+      getXlmBalance(buyerPub, preset.horizonUrl),
+      getXlmBalance(sellerPub, preset.horizonUrl),
+      getTokenBalance(buyerPub, preset),
+      getTokenBalance(sellerPub, preset),
+    ]);
     res.json({
-      items,
-      limit: parsed.limit,
-      nextCursor: nextOffset < allWallets.length ? encodeCursor(nextOffset) : null,
+      buyer: { address: buyerPub, xlm: buyerXlm, musd: buyerMusd },
+      seller: { address: sellerPub, xlm: sellerXlm, musd: sellerMusd },
     });
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message });
@@ -2045,24 +1994,18 @@ app.post(
 app.get("/api/jobs", async (req, res) => {
   try {
     const parsed = jobsQuerySchema.parse(req.query);
-    const cursorOffset = decodeCursor(parsed.cursor);
-    const effectivePage = parsed.cursor ? Math.floor(cursorOffset / parsed.limit) + 1 : parsed.page;
-    const page = await tracedDb("getJobsPage", () => getJobsPage(effectivePage, parsed.limit));
+    const page = await tracedDb("getJobsPage", () => getJobsPage(parsed.page, parsed.limit));
     let jobs = page.items;
     if (parsed.status === "Active") {
       jobs = jobs.filter((j) => j.status === "Funded" || j.status === "Submitted");
     } else if (parsed.status) {
       jobs = jobs.filter((j) => j.status === parsed.status);
     }
-    if (parsed.client) jobs = jobs.filter((j) => String(j.client ?? j.buyer ?? "") === parsed.client);
-    if (parsed.provider) jobs = jobs.filter((j) => String(j.provider ?? j.seller ?? "") === parsed.provider);
-    const nextCursor = page.hasNext ? encodeCursor(effectivePage * parsed.limit) : null;
     res.json({
       page: page.page,
       limit: page.pageSize,
       total: page.total,
       hasNext: page.hasNext,
-      nextCursor,
       items: serialize(await Promise.all(jobs.map(async (job) => ({
         ...job,
         evaluatorProgress: await commerce.getEvaluatorProgress(job.id).catch(() => null),
@@ -2766,8 +2709,18 @@ function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFun
 
 app.use(errorHandler);
 
+const isMainModule = process.argv[1] != null &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+let httpServer: ReturnType<typeof app.listen> | null = null;
+let wss: WebSocketServer | null = null;
+
+export function createApp() {
+  return app;
+}
+
 const PORT = Number(process.env.PORT ?? process.env.DASHBOARD_PORT ?? 3000);
-const httpServer = app.listen(PORT, () => {
+if (isMainModule) {
+httpServer = app.listen(PORT, () => {
   console.log(`Bear Dashboard → http://localhost:${PORT}`);
   console.log(`  Buyer:  ${buyerKeypair.publicKey()}`);
   console.log(`  Seller: ${sellerKeypair.publicKey()}`);
@@ -2779,20 +2732,7 @@ const httpServer = app.listen(PORT, () => {
 // their filter and { action: "unsubscribe" } to clear it. Newly indexed events
 // matching the active filter are pushed as { type: "event", event }. A heartbeat
 // ping is sent every 30 seconds to keep intermediaries from closing the socket.
-const wss = new WebSocketServer({ server: httpServer, path: "/events" });
-
-function closeActiveSseStreams(): void {
-  for (const stream of activeSseResponses) {
-    if (!stream.destroyed) stream.end();
-  }
-  activeSseResponses.clear();
-}
-
-for (const signal of ["SIGTERM", "SIGINT"] as const) {
-  process.once(signal, () => {
-    closeActiveSseStreams();
-  });
-}
+wss = new WebSocketServer({ server: httpServer!, path: "/events" });
 
 wss.on("connection", (socket: WebSocket) => {
   let filter: EventFilter = {};
@@ -2849,6 +2789,7 @@ wss.on("connection", (socket: WebSocket) => {
 
   sendJson({ type: "hello", message: "connected" });
 });
+}
 
 export { app, matchmaking, httpServer, wss, readOnlyDb, auditStore };
 export {
