@@ -123,6 +123,16 @@ export type {
   PaymentCheckResponse,
 } from "./marcPaywallCore.js";
 
+// #874 — pluggable TxHashStore for replayed payment-proof rejection
+export {
+  InMemoryTxHashStore,
+  RedisTxHashStore,
+  type TxHashStore,
+  type ConsumeResult,
+  type RedisLike,
+  type RedisTxHashStoreOptions,
+} from "./txHashStore.js";
+
 // ScVal encoding/decoding helpers for custom contract interactions
 export {
   i128ToScVal,
@@ -141,6 +151,14 @@ export {
 
 // #781 — RPC failover pool (exported for advanced usage / observability)
 export { RpcFailoverPool, type RpcEndpointHealth } from "./baseClient.js";
+
+// #877 — short-lived RPC info cache (account sequence + ledger info)
+export {
+  RpcInfoCache,
+  DEFAULT_RPC_CACHE_TTL_MS,
+  type CachedAccountInfo,
+  type CachedLedgerInfo,
+} from "./baseClient.js";
 
 // #726 — OpenTelemetry distributed tracing bootstrap
 export {

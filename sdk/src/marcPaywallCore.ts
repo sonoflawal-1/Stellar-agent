@@ -19,6 +19,7 @@ import {
   withSpan,
   type MarcSpan,
 } from "./tracing.js";
+import type { TxHashStore } from "./txHashStore.js";
 
 /**
  * Default time-to-live (in milliseconds) for entries in the payment
@@ -591,6 +592,31 @@ export interface MarcPaywallCoreOptions {
    * less are rejected before any signing or network payment occurs.
    */
   minAmount?: string;
+  /**
+   * Pluggable back-end for consumed transaction-hash tracking (issue #874).
+   *
+   * When omitted, the middleware uses an in-process `InMemoryTxHashStore`
+   * which provides correct deduplication for single-replica deployments.
+   *
+   * For multi-replica production deployments pass a {@link RedisTxHashStore}
+   * (or any other {@link TxHashStore} implementation) so that all replicas
+   * share the same seen-hashes record and a single payment cannot unlock
+   * requests on more than one replica.
+   *
+   * @example Redis-backed store
+   * ```typescript
+   * import Redis from "ioredis";
+   * import { RedisTxHashStore } from "marc-stellar-sdk/txHashStore";
+   *
+   * const redis = new Redis(process.env.REDIS_URL);
+   * app.use("/api/pay", marcPaywall({
+   *   payTo: "G...",
+   *   price: "$0.01",
+   *   txHashStore: new RedisTxHashStore(redis),
+   * }));
+   * ```
+   */
+  txHashStore?: TxHashStore;
 }
 
 /**

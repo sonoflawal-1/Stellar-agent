@@ -87,6 +87,46 @@ app.use(
   }),
 );
 
+## Paywall Adapters
+
+Five adapters ship out of the box. Import the one that matches your framework:
+
+| Framework | Import | Example |
+|---|---|---|
+| **Express** | `import { marcPaywall } from "marc-stellar-sdk"` | [`examples/paywall-express`](../examples/paywall-express) |
+| **Fastify** | `import { marcPaywallFastify } from "marc-stellar-sdk"` | [`examples/paywall-fastify`](../examples/paywall-fastify) |
+| **Hono** | `import { marcPaywallHono } from "marc-stellar-sdk"` | [`examples/paywall-hono`](../examples/paywall-hono) |
+| **Next.js App Router** | `import { marcPaywallNext } from "marc-stellar-sdk"` | [`examples/paywall-nextjs`](../examples/paywall-nextjs) |
+| **node:http** | `import { marcPaywallNodeHttp } from "marc-stellar-sdk"` | [`examples/paywall-node-http`](../examples/paywall-node-http) |
+
+All adapters share the same [`MarcPaywallCoreOptions`](#marccorepaywallcoreoptions) and support
+a pluggable `txHashStore` for replay protection across replicas (see [Replay protection](#replay-protection)).
+
+### Replay protection (`txHashStore`)
+
+By default each adapter tracks consumed transaction hashes in an in-process
+TTL map. That is correct for a single-replica deployment. For multi-replica
+production deployments, pass a `RedisTxHashStore` so all replicas share the
+same record and a single payment cannot unlock requests on more than one replica:
+
+```typescript
+import Redis from "ioredis";
+import { RedisTxHashStore } from "marc-stellar-sdk";
+import { marcPaywall } from "marc-stellar-sdk";
+
+const redis = new Redis(process.env.REDIS_URL);
+
+app.use("/api/pay", marcPaywall({
+  payTo: "G...",
+  price: "$0.01",
+  txHashStore: new RedisTxHashStore(redis, { keyPrefix: "myapp:txhash:" }),
+}));
+```
+
+A second request presenting the same transaction hash returns `409 Conflict`
+(hash in-flight) or is served from the idempotency cache (hash already settled).
+
+
 // ── Auto-paying fetch ─────────────────────────────────────────────────────────
 const fetch402 = marcFetch({
   signer: keypair,
