@@ -8,6 +8,9 @@ import {
   shouldRetry,
   dispatchWebhook,
   notifyJobCreated,
+  createSubscriptionStore,
+  generateSecret,
+  verifySubscriptionSignature,
   SIGNATURE_HEADER,
   MAX_ATTEMPTS,
   BASE_BACKOFF_MS,
@@ -194,6 +197,40 @@ describe('dispatchWebhook', () => {
     expect(result.ok).toBe(false);
     expect(result.attempts).toBe(MAX_ATTEMPTS);
     expect(result.error).toBe('boom');
+  });
+});
+
+describe('subscription store and secret rotation', () => {
+  it('creates, lists, updates, rotates and deletes subscriptions', () => {
+    const store = createSubscriptionStore({
+      now: () => 100,
+      idFactory: () => 'sub-1',
+    });
+    const created = store.create({ agentId: 'agent-1', url: ' https://example.com/hook ', secret: 'old' });
+    expect(created.secret).toBe('old');
+    expect(store.list('agent-1')).toHaveLength(1);
+    expect(store.update('sub-1', { active: false })?.active).toBe(false);
+    const rotated = store.rotateSecret('sub-1', 1000);
+    expect(rotated?.previousSecret).toBe('old');
+    expect(rotated?.previousSecretExpiresAt).toBe(1100);
+    expect(store.delete('sub-1')).toBe(true);
+  });
+
+  it('records deliveries and accepts only in-grace previous secrets', () => {
+    const store = createSubscriptionStore({ now: () => 100 });
+    const sub = store.create({ agentId: 'agent-1', url: 'https://example.com', secret: 'new' });
+    sub.previousSecret = 'old';
+    sub.previousSecretExpiresAt = 200;
+    const body = '{}';
+    const oldSignature = generateSignature(body, 'old');
+    expect(verifySubscriptionSignature(sub, body, oldSignature, 200)).toBe(true);
+    expect(verifySubscriptionSignature(sub, body, oldSignature, 201)).toBe(false);
+    store.recordDelivery({ subscriptionId: sub.id, ok: false, attempts: 3, timestamp: 100 });
+    expect(store.listDeliveries(sub.id)).toHaveLength(1);
+  });
+
+  it('generates cryptographically random hex secrets', () => {
+    expect(generateSecret(16)).toMatch(/^[0-9a-f]{32}$/);
   });
 });
 
