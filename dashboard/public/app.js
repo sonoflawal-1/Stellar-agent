@@ -79,7 +79,8 @@
     agents: null,
     jobs: null,
     history: null,
-    loading: { stats: false, wallets: false, agents: false, jobs: false },
+    loading: { stats: false, wallets: false, agents: false, jobs: false, events: false },
+    errors: { stats: null, wallets: null, agents: null, jobs: null, events: null },
     jobFilter: "Active",
     jobSearch: "",
     jobPage: 1,
@@ -1100,6 +1101,23 @@
   function hideOfflineBanner() {
     var el = ensureBanner();
     el.style.display = "none";
+  }
+
+  function renderAsyncState(container, options) {
+    if (!container) return;
+    if (options.loading) {
+      container.innerHTML = '<div class="async-state" role="status" aria-live="polite">Loading...</div>';
+      return;
+    }
+    if (options.error) {
+      container.innerHTML = '<div class="async-state" role="alert"><p>Unable to load this view.</p><button type="button" class="btn btn-primary async-retry">Retry</button></div>';
+      const retry = container.querySelector(".async-retry");
+      if (retry) retry.addEventListener("click", options.retry);
+      return;
+    }
+    if (options.empty) {
+      container.innerHTML = '<div class="async-state" role="status">No data available.</div>';
+    }
   }
 
   // Renders an actionable "Something went wrong" view in place of the page.
@@ -2950,7 +2968,9 @@
     state.loading.stats = true;
     try {
       state.stats = await api("/stats");
+      state.errors.stats = null;
     } catch (e) {
+      state.errors.stats = e;
       console.error(e);
     }
     state.loading.stats = false;
@@ -2959,7 +2979,9 @@
     state.loading.wallets = true;
     try {
       state.wallets = await api("/wallets");
+      state.errors.wallets = null;
     } catch (e) {
+      state.errors.wallets = e;
       console.error(e);
     }
     state.loading.wallets = false;
@@ -2967,6 +2989,7 @@
   async function loadAgents(page = state.agentPage, paged = true) {
     state.loading.agents = true;
     try {
+      state.errors.agents = null;
       const data = await api(
         paged ? "/agents?page=" + page + "&pageSize=" + state.agentPageSize : "/agents",
       );
@@ -2974,6 +2997,7 @@
       state.agentPage = data.page || page;
       state.agentTotal = data.total || state.agents.length;
     } catch (e) {
+      state.errors.agents = e;
       console.error(e);
     }
     state.loading.agents = false;
@@ -3055,7 +3079,9 @@
       state.jobPage = result.page || page;
       state.jobTotal = result.total || 0;
       state.jobHasNext = Boolean(result.hasNext);
+      state.errors.jobs = null;
     } catch (e) {
+      state.errors.jobs = e;
       console.error(e);
     }
     state.loading.jobs = false;
@@ -4624,7 +4650,7 @@
   var networkPresets = null;
   var networkPresetsPromise = null;
 
-  function getNetworkPresets() {
+  async function getNetworkPresets() {
     if (networkPresets) return Promise.resolve(networkPresets);
     if (networkPresetsPromise) return networkPresetsPromise;
     networkPresetsPromise = (async function () {

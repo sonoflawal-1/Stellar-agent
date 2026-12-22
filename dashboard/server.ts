@@ -1,8 +1,3 @@
-Looking at the current file, I need to make several changes. However, I notice the file references several things that don't exist in the current content (`env`, `instrumentRpc`, `tracedRpc`, `tracedDb`, `activeEscrowJobsGauge`, `stellarEventsIngestedTotal`, `deliverableValidator`, `rpcServer`). These appear to be from a larger codebase that's been partially shown. I'll work with what's present and make the requested changes while preserving existing functionality.
-
-Since the step references new lib files (`lib/embeddings.ts`, `lib/readiness.ts`, `lib/apiError.ts`) that I need to import, and the audit store needs new filter/cursor support, I'll wire these in assuming those modules exist per the plan. Let me implement the changes:
-
-```typescript
 import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -734,6 +729,20 @@ const jobStatusSchema = z.enum([
   "Cancelled",
   "Disputed",
 ]);
+
+const exportQuerySchema = z.object({
+  format: z.enum(["csv", "json"]).default("json"),
+  status: z.string().min(1).optional(),
+  client: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+  limit: z.coerce.number().int().positive().max(100).default(100),
+});
+
+function csvEscape(value: unknown): string {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
 
 const jobsQuerySchema = z.object({
   status: z.string().min(1).optional(),
@@ -1776,6 +1785,59 @@ app.get("/api/events", async (req, res) => {
   }
 });
 
+app.get("/api/export/events", async (req, res) => {
+  try {
+    const parsed = exportQuerySchema.parse(req.query);
+    const filter = parseEventFilter(req.query as Record<string, unknown>);
+    if (parsed.format === "csv") {
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="events.csv"');
+      res.write("id,contractId,eventType,ledger,txHash,timestamp,data\n");
+    } else {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="events.jsonl"');
+    }
+
+    if (readOnlyDb) {
+      let offset = 0;
+      while (true) {
+        const clauses: string[] = [];
+        const params: unknown[] = [];
+        if (filter.contract) { clauses.push("contract_id = ?"); params.push(filter.contract); }
+        if (filter.eventType) { clauses.push("event_type = ?"); params.push(filter.eventType); }
+        const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+        const rows = readOnlyDb.prepare(`SELECT id, contract_id, event_type, topics, data, ledger, tx_hash, timestamp FROM events ${where} ORDER BY id ASC LIMIT ? OFFSET ?`).all(...params, parsed.limit, offset) as Array<Record<string, unknown>>;
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          const event = { id: String(row.id), contractId: row.contract_id, eventType: row.event_type, data: row.data, ledger: row.ledger, txHash: row.tx_hash, timestamp: row.timestamp };
+          if (parsed.format === "csv") {
+            res.write([event.id, event.contractId, event.eventType, event.ledger, event.txHash, event.timestamp, typeof event.data === "string" ? event.data : JSON.stringify(event.data)]
+              .map(csvEscape).join(",") + "\n");
+          } else {
+            res.write(JSON.stringify(event) + "\n");
+          }
+        }
+        offset += rows.length;
+        if (rows.length < parsed.limit) break;
+      }
+    } else {
+      const allEvents = (await events.getEvents()) as unknown as SorobanEvent[];
+      for (const event of allEvents.filter((item) => eventMatchesFilter(item, filter))) {
+        if (parsed.format === "csv") {
+          res.write([event.id, event.contractId, event.eventType, event.ledger, event.txHash, event.timestamp, event.data]
+            .map(csvEscape).join(",") + "\n");
+        } else {
+          res.write(JSON.stringify(event) + "\n");
+        }
+      }
+    }
+    res.end();
+  } catch (err: unknown) {
+    if (respondWithValidationError(err, res)) return;
+    handleRouteError(err, res);
+  }
+});
+
 // Server-Sent Events: simple real-time stream for dashboard clients
 app.get("/api/stream", (req, res) => {
   // Headers for SSE
@@ -2015,6 +2077,43 @@ app.get("/api/jobs", async (req, res) => {
   } catch (err: unknown) {
     if (respondWithValidationError(err, res)) return;
     res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.get("/api/export/jobs", async (req, res) => {
+  try {
+    const parsed = exportQuerySchema.parse(req.query);
+    if (parsed.format === "csv") {
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="jobs.csv"');
+      res.write("id,status,client,provider,budget,createdAt,completedAt\n");
+    } else {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="jobs.jsonl"');
+    }
+
+    let page = 1;
+    let hasNext = true;
+    while (hasNext) {
+      const result = await getJobsPage(page, parsed.limit);
+      for (const job of result.items) {
+        if (parsed.status && job.status !== parsed.status) continue;
+        if (parsed.client && String(job.client ?? job.buyer ?? "") !== parsed.client) continue;
+        if (parsed.provider && String(job.provider ?? job.seller ?? "") !== parsed.provider) continue;
+        if (parsed.format === "csv") {
+          res.write([job.id, job.status, job.client ?? job.buyer, job.provider ?? job.seller, job.budget, job.createdAt, job.completedAt]
+            .map(csvEscape).join(",") + "\n");
+        } else {
+          res.write(JSON.stringify(serialize(job)) + "\n");
+        }
+      }
+      hasNext = result.hasNext;
+      page += 1;
+    }
+    res.end();
+  } catch (err: unknown) {
+    if (respondWithValidationError(err, res)) return;
+    handleRouteError(err, res);
   }
 });
 
